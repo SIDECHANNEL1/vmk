@@ -65,6 +65,10 @@ verify:
       cmd: "bash examples/use_rust/toucan2/scripts/build-uf2.sh"
       kind: build
       timeout_seconds: 300
+    - name: build-cornix-uf2
+      cmd: "bash examples/use_rust/cornix/scripts/build-uf2.sh"
+      kind: build
+      timeout_seconds: 300
   check_ci_parity: true
 
 invariants:
