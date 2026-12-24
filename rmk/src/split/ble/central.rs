@@ -1,10 +1,13 @@
+use core::cell::Cell;
 use core::pin::Pin;
 
 #[cfg(feature = "subrating")]
 use bt_hci::cmd::le::LeSubrateRequest;
 use bt_hci::cmd::le::{LeReadLocalSupportedFeatures, LeReadPhy, LeSetPhy};
 use bt_hci::controller::{ControllerCmdAsync, ControllerCmdSync};
+use bt_hci::param::LeAdvEventKind;
 use embassy_futures::select::{Either, Either3, select, select_slice, select3};
+use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
@@ -12,7 +15,7 @@ use embassy_time::{Duration, Timer, with_timeout};
 use trouble_host::prelude::*;
 
 use super::GattSplitMessage;
-use crate::ble::adv::Adv;
+use crate::ble::adv::{Adv, AdvFormat};
 use crate::ble::scan::{SPLIT_CENTRAL_SCAN_WINDOW, connect, scan_config, start_scan};
 use crate::ble::{CentralCmds, update_ble_phy, update_conn_params, wait_for_stack_started};
 use crate::event::{EventSubscriber, SleepStateEvent, SubscribableEvent};
@@ -22,16 +25,129 @@ use crate::split::driver::{PeripheralManager, SplitDriverError, SplitReader, Spl
 use crate::split::{PeripheralMatrixConfig, SPLIT_MESSAGE_MAX_SIZE, SplitMessage};
 use crate::storage::{StorageItem, StorageKey, StorageValue, read, store_unchecked};
 
-static PERIPHERAL_FOUND: Signal<crate::RawMutex, (u8, BdAddr)> = Signal::new();
+static PERIPHERAL_FOUND: Signal<crate::RawMutex, (u8, BdAddr, AdvFormat)> = Signal::new();
+static WATCHED_PENDING: BlockingMutex<crate::RawMutex, Cell<[Option<Address>; crate::NUM_SPLIT_PERIPHERALS]>> =
+    BlockingMutex::new(Cell::new([None; crate::NUM_SPLIT_PERIPHERALS]));
+static PENDING_ADV_SEEN: Signal<crate::RawMutex, ([u8; 6], u8, AdvFormat)> = Signal::new();
+
+struct WatchedPendingGuard;
+
+impl Drop for WatchedPendingGuard {
+    fn drop(&mut self) {
+        WATCHED_PENDING.lock(|watched| watched.set([None; crate::NUM_SPLIT_PERIPHERALS]));
+    }
+}
+
+fn set_watched_pending(targets: &[Address]) -> WatchedPendingGuard {
+    let mut slots = [None; crate::NUM_SPLIT_PERIPHERALS];
+    for (slot, &target) in slots.iter_mut().zip(targets) {
+        *slot = Some(target);
+    }
+    WATCHED_PENDING.lock(|watched| watched.set(slots));
+    WatchedPendingGuard
+}
+
+fn has_watched_pending() -> bool {
+    WATCHED_PENDING.lock(|watched| watched.get().iter().any(Option::is_some))
+}
+
+fn is_watched_pending(address: Address) -> bool {
+    WATCHED_PENDING.lock(|watched| watched.get().contains(&Some(address)))
+}
+
+/// One peripheral slot's link: the connection and the wire format it speaks.
+type PeripheralLink<'a> = (Connection<'a, DefaultPacketPool>, AdvFormat);
+
+fn format_label(format: AdvFormat) -> &'static str {
+    match format {
+        AdvFormat::Current => "current",
+        AdvFormat::Legacy => "legacy",
+    }
+}
 
 /// One peripheral link's lifecycle, owned by [`scan_and_connect_peripherals`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlotState {
     /// Unknown address: discover the peripheral by scanning.
     NoAddr,
-    /// Known address without a live session: connect the peripheral.
-    Disconnected([u8; 6]),
+    /// Known address without a live session: verify its advertised format if needed,
+    /// then connect the peripheral.
+    Disconnected {
+        addr: [u8; 6],
+        format: AdvFormat,
+        format_verified: bool,
+    },
     /// The link is up and handed to the slot's session task.
-    Connected([u8; 6]),
+    Connected { addr: [u8; 6], format: AdvFormat },
+}
+
+/// Reconcile a live advertisement observed during pre-connect verification against
+/// `peripheral_slots`, returning any [`PeerAddress`] updates to persist in storage.
+fn reconcile_verified_peripheral(
+    peripheral_slots: &mut [SlotState],
+    seen_addr: [u8; 6],
+    advertised_id: u8,
+    observed_format: AdvFormat,
+) -> heapless::Vec<PeerAddress, 2> {
+    let mut updates = heapless::Vec::new();
+    let Some(slot_id) = peripheral_slots.iter().position(|slot| {
+        matches!(
+            slot,
+            SlotState::Disconnected {
+                addr,
+                format_verified: false,
+                ..
+            } if *addr == seen_addr
+        )
+    }) else {
+        return updates;
+    };
+
+    let SlotState::Disconnected {
+        addr,
+        format: stored_format,
+        ..
+    } = peripheral_slots[slot_id]
+    else {
+        return updates;
+    };
+
+    if advertised_id as usize != slot_id {
+        warn!(
+            "Peripheral {:?} advertised id {} instead of stored slot {}, clearing stale slot",
+            addr, advertised_id, slot_id
+        );
+        peripheral_slots[slot_id] = SlotState::NoAddr;
+        let _ = updates.push(PeerAddress::new(slot_id as u8, false, [0; 6]));
+        if let Some(target_slot) = peripheral_slots.get_mut(advertised_id as usize)
+            && matches!(target_slot, SlotState::NoAddr)
+        {
+            *target_slot = SlotState::Disconnected {
+                addr,
+                format: observed_format,
+                format_verified: true,
+            };
+            let _ = updates.push(PeerAddress::new_with_format(advertised_id, true, addr, observed_format));
+        }
+        return updates;
+    }
+
+    if observed_format != stored_format {
+        info!(
+            "Peripheral {} ({:?}) changed adv format {} -> {}",
+            slot_id,
+            addr,
+            format_label(stored_format),
+            format_label(observed_format)
+        );
+        let _ = updates.push(PeerAddress::new_with_format(slot_id as u8, true, addr, observed_format));
+    }
+    peripheral_slots[slot_id] = SlotState::Disconnected {
+        addr,
+        format: observed_format,
+        format_verified: true,
+    };
+    updates
 }
 
 // The split service and its two characteristics, declared by `#[gatt_service]`
@@ -48,7 +164,7 @@ const CUSTOM_TO_PERIPHERAL_UUID: u128 = 0x5f2a7c15_9b3e_4a51_8d76_2c1e4b8a6f03;
 /// that slot's session; sessions report back on `ended`.
 pub(crate) async fn scan_and_connect_peripherals<'a, C: Controller + CentralCmds>(
     stack: &'a Stack<'_, C, DefaultPacketPool>,
-    conns: &[Channel<NoopRawMutex, Connection<'a, DefaultPacketPool>, 1>; crate::NUM_SPLIT_PERIPHERALS],
+    conns: &[Channel<NoopRawMutex, PeripheralLink<'a>, 1>; crate::NUM_SPLIT_PERIPHERALS],
     ended: &Channel<NoopRawMutex, usize, { crate::NUM_SPLIT_PERIPHERALS }>,
 ) {
     // Load each peripheral's stored address first.
@@ -57,33 +173,59 @@ pub(crate) async fn scan_and_connect_peripherals<'a, C: Controller + CentralCmds
         if let Ok(Some(StorageValue::PeerAddress(peer))) = read(StorageKey::PeerAddress(id as u8)).await
             && peer.is_valid
         {
-            *slot = SlotState::Disconnected(peer.address);
+            let format = if peer.legacy {
+                AdvFormat::Legacy
+            } else {
+                AdvFormat::Current
+            };
+            *slot = SlotState::Disconnected {
+                addr: peer.address,
+                format,
+                format_verified: false,
+            };
         }
     }
 
     let mut central = stack.central();
     wait_for_stack_started().await;
     loop {
-        // Mark ended sessions `Disconnected`.
+        // Mark ended sessions `Disconnected`; re-verify their format before reconnecting
+        // in case the peripheral was reflashed while disconnected.
         while let Ok(id) = ended.try_receive() {
-            if let SlotState::Connected(addr) = peripheral_slots[id] {
-                peripheral_slots[id] = SlotState::Disconnected(addr);
+            if let SlotState::Connected { addr, format } = peripheral_slots[id] {
+                peripheral_slots[id] = SlotState::Disconnected {
+                    addr,
+                    format,
+                    format_verified: false,
+                };
             }
         }
 
-        // Put every pending address in one accept list: the controller connects
+        // Put every verified pending address in one accept list: the controller connects
         // to whichever peripheral answers first, so an absent one doesn't block
         // a present one for the whole timeout window.
-        let mut pending: heapless::Vec<(usize, [u8; 6]), { crate::NUM_SPLIT_PERIPHERALS }> = heapless::Vec::new();
+        let mut verified_pending: heapless::Vec<(usize, [u8; 6], AdvFormat), { crate::NUM_SPLIT_PERIPHERALS }> =
+            heapless::Vec::new();
+        let mut unverified_pending: heapless::Vec<(usize, [u8; 6], AdvFormat), { crate::NUM_SPLIT_PERIPHERALS }> =
+            heapless::Vec::new();
         for (id, slot) in peripheral_slots.iter().enumerate() {
-            if let SlotState::Disconnected(addr) = slot {
-                let _ = pending.push((id, *addr));
+            if let SlotState::Disconnected {
+                addr,
+                format,
+                format_verified,
+            } = slot
+            {
+                if *format_verified {
+                    let _ = verified_pending.push((id, *addr, *format));
+                } else {
+                    let _ = unverified_pending.push((id, *addr, *format));
+                }
             }
         }
-        if !pending.is_empty() {
-            // If there're `Disconnected` peripherals, connect to them first.
+        if !verified_pending.is_empty() {
+            // Connect to `Disconnected` peripherals whose advertised format is verified.
             let targets: heapless::Vec<Address, { crate::NUM_SPLIT_PERIPHERALS }> =
-                pending.iter().map(|(_, addr)| Address::random(*addr)).collect();
+                verified_pending.iter().map(|(_, addr, _)| Address::random(*addr)).collect();
             let config = ConnectConfig {
                 connect_params: default_split_conn_params(),
                 scan_config: ScanConfig {
@@ -91,14 +233,16 @@ pub(crate) async fn scan_and_connect_peripherals<'a, C: Controller + CentralCmds
                     ..scan_config(SPLIT_CENTRAL_SCAN_WINDOW)
                 },
             };
-            info!("Start connecting, {} peripheral(s) pending", pending.len());
+            info!("Start connecting, {} peripheral(s) pending", verified_pending.len());
             let connected = match with_timeout(Duration::from_secs(15), connect(&mut central, &config)).await {
                 Ok(Ok(conn)) => {
                     let peer = conn.peer_address();
-                    if let Some(&(id, addr)) = pending.iter().find(|(_, addr)| Address::random(*addr) == peer) {
+                    if let Some(&(id, addr, format)) =
+                        verified_pending.iter().find(|(_, addr, _)| Address::random(*addr) == peer)
+                    {
                         info!("Connected to peripheral {}", id);
-                        peripheral_slots[id] = SlotState::Connected(addr);
-                        conns[id].send(conn).await;
+                        peripheral_slots[id] = SlotState::Connected { addr, format };
+                        conns[id].send((conn, format)).await;
                     } else {
                         warn!("Connected peer {:?} matches no pending slot", peer.addr);
                     }
@@ -106,16 +250,33 @@ pub(crate) async fn scan_and_connect_peripherals<'a, C: Controller + CentralCmds
                 }
                 Ok(Err(e)) => {
                     error!("Connect error: {:?}", e);
+                    for &(id, addr, format) in &verified_pending {
+                        peripheral_slots[id] = SlotState::Disconnected {
+                            addr,
+                            format,
+                            format_verified: false,
+                        };
+                    }
                     Timer::after_millis(500).await;
                     false
                 }
                 Err(_) => {
                     // None answered.
                     if crate::state::current_sleep_state() {
-                        warn!("Connect timeout while asleep, keeping {} address(es)", pending.len());
+                        warn!(
+                            "Connect timeout while asleep, keeping {} address(es)",
+                            verified_pending.len()
+                        );
+                        for &(id, addr, format) in &verified_pending {
+                            peripheral_slots[id] = SlotState::Disconnected {
+                                addr,
+                                format,
+                                format_verified: false,
+                            };
+                        }
                     } else {
-                        warn!("Connect timeout, clearing {} address(es)", pending.len());
-                        for &(id, _) in &pending {
+                        warn!("Connect timeout, clearing {} address(es)", verified_pending.len());
+                        for &(id, _, _) in &verified_pending {
                             peripheral_slots[id] = SlotState::NoAddr;
                         }
                     }
@@ -127,7 +288,62 @@ pub(crate) async fn scan_and_connect_peripherals<'a, C: Controller + CentralCmds
             if !connected {
                 wait_until_wakeup(ended).await;
             }
-        } else if peripheral_slots.iter().all(|s| matches!(s, SlotState::Connected(_))) {
+        } else if !unverified_pending.is_empty() {
+            // Confirm the current advertised wire format of known peripheral address(es)
+            // before opening a session, so reflashing between stock and current firmware
+            // on the same FICR address refreshes the codec instead of reusing a stale tag.
+            let targets: heapless::Vec<Address, { crate::NUM_SPLIT_PERIPHERALS }> = unverified_pending
+                .iter()
+                .map(|(_, addr, _)| Address::random(*addr))
+                .collect();
+            let _watch_guard = set_watched_pending(&targets);
+            PENDING_ADV_SEEN.reset();
+            info!("Verifying adv format for {} known peripheral(s)", unverified_pending.len());
+            let session = start_scan(stack, SPLIT_CENTRAL_SCAN_WINDOW, &targets).await;
+            // Allow time for any initial 10s directed-advertising phase to fall back to
+            // undirected advertising carrying decodable format data.
+            let event = with_timeout(
+                Duration::from_secs(30),
+                select(PENDING_ADV_SEEN.wait(), ended.ready_to_receive()),
+            )
+            .await;
+            session.stop().await;
+            drop(_watch_guard);
+
+            match event {
+                Ok(Either::First((seen_addr, advertised_id, observed_format))) => {
+                    for update in reconcile_verified_peripheral(
+                        &mut peripheral_slots,
+                        seen_addr,
+                        advertised_id,
+                        observed_format,
+                    ) {
+                        store_unchecked(StorageItem::PeerAddress(update)).await;
+                    }
+                }
+                Ok(Either::Second(())) => {}
+                Err(_) => {
+                    if crate::state::current_sleep_state() {
+                        warn!(
+                            "Format verification timeout while asleep, keeping {} address(es)",
+                            unverified_pending.len()
+                        );
+                    } else {
+                        warn!(
+                            "Format verification timeout, clearing {} address(es)",
+                            unverified_pending.len()
+                        );
+                        for &(id, _, _) in &unverified_pending {
+                            peripheral_slots[id] = SlotState::NoAddr;
+                        }
+                    }
+                    wait_until_wakeup(ended).await;
+                }
+            }
+        } else if peripheral_slots
+            .iter()
+            .all(|s| matches!(s, SlotState::Connected { .. }))
+        {
             // All peripherals are connected: wait until a session ends.
             ended.ready_to_receive().await;
         } else if crate::state::current_sleep_state() {
@@ -137,6 +353,7 @@ pub(crate) async fn scan_and_connect_peripherals<'a, C: Controller + CentralCmds
         } else {
             // Place the `NoAddr` peripherals by scanning for them.
             info!("Start scanning peripherals");
+            PERIPHERAL_FOUND.reset();
             let session = start_scan(stack, SPLIT_CENTRAL_SCAN_WINDOW, &[]).await;
             let event = with_timeout(
                 Duration::from_secs(30),
@@ -147,16 +364,23 @@ pub(crate) async fn scan_and_connect_peripherals<'a, C: Controller + CentralCmds
             // initiator until then.
             session.stop().await;
             info!("Stop scanning");
-            if let Ok(Either::First((id, addr))) = event {
+            if let Ok(Either::First((id, addr, format))) = event {
                 // The id comes off the air — bounds-check it. Keep the first
                 // address seen for a slot; an occupied slot is cleared only
                 // when connecting to it times out.
                 match peripheral_slots.get_mut(id as usize) {
                     Some(slot) if matches!(slot, SlotState::NoAddr) => {
                         let addr = addr.into_inner();
-                        info!("Scanned new peripheral {:?}", addr);
-                        *slot = SlotState::Disconnected(addr);
-                        store_unchecked(StorageItem::PeerAddress(PeerAddress::new(id, true, addr))).await;
+                        info!("Scanned new peripheral {:?}, format {}", addr, format_label(format));
+                        *slot = SlotState::Disconnected {
+                            addr,
+                            format,
+                            format_verified: true,
+                        };
+                        store_unchecked(StorageItem::PeerAddress(PeerAddress::new_with_format(
+                            id, true, addr, format,
+                        )))
+                        .await;
                     }
                     _ => {}
                 }
@@ -182,12 +406,40 @@ pub(crate) struct ScanHandler;
 
 impl ScanHandler {
     fn on_reports<'a>(&self, reports: impl Iterator<Item = (BdAddr, &'a [u8])>) {
-        for (addr, data) in reports {
-            let Some(Adv::SplitPeripheral { id }) = Adv::decode(data) else {
+        self.on_adv_packets(reports.map(|(addr, data)| (Address::random(addr.into_inner()), data, false)));
+    }
+
+    fn on_adv_packets<'a>(&self, reports: impl Iterator<Item = (Address, &'a [u8], bool)>) {
+        let watching_pending = has_watched_pending();
+        for (address, data, directed) in reports {
+            // Directed advertisements carry no AD data and are sent by both stock and
+            // current peripherals; only undirected split advertisements can verify format.
+            if directed {
+                continue;
+            }
+            let Some((Adv::SplitPeripheral { id }, format)) = Adv::decode_report(data) else {
                 continue;
             };
-            info!("Found split peripheral: id={:?}, addr={:?}", id, addr);
-            PERIPHERAL_FOUND.signal((id, addr));
+            if watching_pending {
+                if is_watched_pending(address) {
+                    info!(
+                        "Verified split peripheral: id={:?}, addr={:?}, format {}",
+                        id,
+                        address.addr,
+                        format_label(format)
+                    );
+                    PENDING_ADV_SEEN.signal((address.addr.into_inner(), id, format));
+                    break;
+                }
+                continue;
+            }
+            info!(
+                "Found split peripheral: id={:?}, addr={:?}, format {}",
+                id,
+                address.addr,
+                format_label(format)
+            );
+            PERIPHERAL_FOUND.signal((id, address.addr, format));
             break;
         }
     }
@@ -196,11 +448,23 @@ impl ScanHandler {
 impl EventHandler for ScanHandler {
     #[cfg(feature = "ext_adv")]
     fn on_ext_adv_reports(&self, it: bt_hci::param::LeExtAdvReportsIter<'_>) {
-        self.on_reports(it.map_while(Result::ok).map(|report| (report.addr, report.data)));
+        self.on_adv_packets(it.map_while(Result::ok).map(|report| {
+            (
+                Address::new(report.addr_kind, report.addr),
+                report.data,
+                report.event_kind.directed(),
+            )
+        }));
     }
 
     fn on_adv_reports(&self, it: LeAdvReportsIter<'_>) {
-        self.on_reports(it.map_while(Result::ok).map(|report| (report.addr, report.data)));
+        self.on_adv_packets(it.map_while(Result::ok).map(|report| {
+            (
+                Address::new(report.addr_kind, report.addr),
+                report.data,
+                report.event_kind == LeAdvEventKind::AdvDirectInd,
+            )
+        }));
     }
 }
 
@@ -219,7 +483,7 @@ pub(crate) async fn run_peripheral_sessions<
         + ControllerCmdSync<LeReadLocalSupportedFeatures>
         + ControllerCmdAsync<LeSubrateRequest>,
 >(
-    conns: &[Channel<NoopRawMutex, Connection<'a, DefaultPacketPool>, 1>; crate::NUM_SPLIT_PERIPHERALS],
+    conns: &[Channel<NoopRawMutex, PeripheralLink<'a>, 1>; crate::NUM_SPLIT_PERIPHERALS],
     ended: &Channel<NoopRawMutex, usize, { crate::NUM_SPLIT_PERIPHERALS }>,
     stack: &'a Stack<'_, C, DefaultPacketPool>,
     matrix_configs: &[PeripheralMatrixConfig; crate::NUM_SPLIT_PERIPHERALS],
@@ -228,9 +492,9 @@ pub(crate) async fn run_peripheral_sessions<
     let mut sessions = crate::ble::array_from_fn::<_, { crate::NUM_SPLIT_PERIPHERALS }>(|id| {
         async move {
             loop {
-                let conn = conns[id].receive().await;
+                let (conn, format) = conns[id].receive().await;
                 set_peripheral_connected(id, true);
-                if let Err(e) = run_central_manager_task(id, stack, &conn, matrix_configs[id]).await {
+                if let Err(e) = run_central_manager_task(id, stack, &conn, format, matrix_configs[id]).await {
                     error!("BLE central error: {:?}", e);
                 }
                 set_peripheral_connected(id, false);
@@ -420,6 +684,7 @@ async fn run_central_manager_task<
     id: usize,
     stack: &'b Stack<'s, C, P>,
     conn: &Connection<'b, P>,
+    format: AdvFormat,
     matrix_config: PeripheralMatrixConfig,
 ) -> Result<(), BleHostError<C::Error>> {
     let client = GattClient::<C, P, 10>::new(stack, conn).await?;
@@ -432,7 +697,7 @@ async fn run_central_manager_task<
 
     let (Either3::First(e) | Either3::Second(e) | Either3::Third(e)) = select3(
         ble_central_task(&client, conn),
-        discover_and_run_manager(id, &client, matrix_config),
+        discover_and_run_manager(id, &client, format, matrix_config),
         update_conn_params_on_sleep_change(stack, conn),
     )
     .await;
@@ -465,6 +730,7 @@ async fn ble_central_task<'a, C: Controller + ControllerCmdAsync<LeSetPhy>, P: P
 async fn discover_and_run_manager<C: Controller + ControllerCmdAsync<LeSetPhy>, P: PacketPool>(
     id: usize,
     client: &GattClient<'_, C, P, 10>,
+    format: AdvFormat,
     matrix_config: PeripheralMatrixConfig,
 ) -> Result<(), BleHostError<C::Error>> {
     let services = client
@@ -487,6 +753,7 @@ async fn discover_and_run_manager<C: Controller + ControllerCmdAsync<LeSetPhy>, 
         listener,
         message_to_peripheral,
         client,
+        legacy: format == AdvFormat::Legacy,
     };
     #[cfg(not(feature = "custom_message"))]
     PeripheralManager::new(split_ble_driver, id, matrix_config).run().await;
@@ -565,6 +832,7 @@ struct BleSplitCentralDriver<'a, 'b, 'c, C: Controller + ControllerCmdAsync<LeSe
     listener: NotificationListener<'b, { trouble_host::config::GATT_CLIENT_NOTIFICATION_MTU }>,
     message_to_peripheral: Characteristic<GattSplitMessage>,
     client: &'c GattClient<'a, C, P, 10>,
+    legacy: bool,
 }
 
 impl<'a, 'b, 'c, C: Controller + ControllerCmdAsync<LeSetPhy>, P: PacketPool> SplitReader
@@ -572,7 +840,11 @@ impl<'a, 'b, 'c, C: Controller + ControllerCmdAsync<LeSetPhy>, P: PacketPool> Sp
 {
     async fn read(&mut self) -> Result<SplitMessage, SplitDriverError> {
         let data = self.listener.next().await;
-        let message = postcard::from_bytes(data.as_ref()).map_err(|_| SplitDriverError::DeserializeError)?;
+        let message = if self.legacy {
+            super::legacy::decode_legacy(data.as_ref())?
+        } else {
+            postcard::from_bytes(data.as_ref()).map_err(|_| SplitDriverError::DeserializeError)?
+        };
         debug!("Received split message: {:?}", message);
 
         // Key events from the peripheral count as activity for sleep management
@@ -588,6 +860,24 @@ impl<'a, 'b, 'c, C: Controller + ControllerCmdAsync<LeSetPhy>, P: PacketPool> Sp
     for BleSplitCentralDriver<'a, 'b, 'c, C, P>
 {
     async fn write(&mut self, message: &SplitMessage) -> Result<usize, SplitDriverError> {
+        if self.legacy {
+            let mut buf = [0u8; SPLIT_MESSAGE_MAX_SIZE];
+            let Some(len) = super::legacy::encode_legacy(message, &mut buf)? else {
+                return Ok(0);
+            };
+            if let Err(e) = self
+                .client
+                .write_characteristic_without_response(&self.message_to_peripheral, &buf[..len])
+                .await
+            {
+                if let BleHostError::BleHost(Error::NotFound) = e {
+                    error!("Peripheral disconnected");
+                    return Err(SplitDriverError::Disconnected);
+                }
+                error!("BLE message_to_peripheral_write error: {:?}", e);
+            }
+            return Ok(len);
+        }
         let gatt_msg = GattSplitMessage::try_from(message)?;
         if let Err(e) = self
             .client
@@ -659,16 +949,20 @@ async fn update_conn_params_on_sleep_change<
     }
 }
 
+#[cfg(test)]
+static SCAN_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(all(test, feature = "ext_adv"))]
 mod tests {
     use bt_hci::FromHciBytes;
     use bt_hci::param::{BdAddr, LeExtAdvReports};
     use trouble_host::prelude::EventHandler;
 
-    use super::{PERIPHERAL_FOUND, ScanHandler};
+    use super::{AdvFormat, PERIPHERAL_FOUND, SCAN_TEST_LOCK, ScanHandler};
 
     #[test]
     fn extended_reports_discover_only_split_peripherals() {
+        let _lock = SCAN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for (data, expected_id) in [
             (&[0x02, 0x01, 0x04, 0x05, 0xFF, 0x53, 0x52, 0x00, 0x02][..], Some(2)),
             (&[0x04, 0xFF, 0x53, 0x52, 0x01][..], None),
@@ -686,7 +980,191 @@ mod tests {
             ScanHandler.on_ext_adv_reports(reports.iter());
             assert_eq!(
                 PERIPHERAL_FOUND.try_take(),
-                expected_id.map(|id| (id, BdAddr::new([1, 2, 3, 4, 5, 0xC6])))
+                expected_id.map(|id| (id, BdAddr::new([1, 2, 3, 4, 5, 0xC6]), AdvFormat::Current))
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use bt_hci::param::BdAddr;
+    use trouble_host::prelude::Address;
+
+    use super::{
+        AdvFormat, PENDING_ADV_SEEN, PERIPHERAL_FOUND, SCAN_TEST_LOCK, ScanHandler, SlotState,
+        reconcile_verified_peripheral, set_watched_pending,
+    };
+
+    #[test]
+    fn legacy_and_current_split_advertisements_signal_their_format() {
+        let _lock = SCAN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let addr = BdAddr::new([1, 2, 3, 4, 5, 0xC6]);
+        // The stock peripheral's advertisement: flags, the stock split
+        // service UUID, and company 0xe118 carrying the peripheral id.
+        let legacy = [
+            0x02, 0x01, 0x06, 0x11, 0x07, 70, 153, 101, 152, 54, 53, 10, 191, 7, 75, 229, 24, 170, 251, 213, 77, 0x04,
+            0xFF, 0x18, 0xE1, 0x02,
+        ];
+        let current = [0x02, 0x01, 0x04, 0x05, 0xFF, 0x53, 0x52, 0x00, 0x02];
+        for (data, expected) in [
+            (&legacy[..], (2, addr, AdvFormat::Legacy)),
+            (&current[..], (2, addr, AdvFormat::Current)),
+        ] {
+            PERIPHERAL_FOUND.reset();
+            ScanHandler.on_reports(core::iter::once((addr, data)));
+            assert_eq!(PERIPHERAL_FOUND.try_take(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn pending_verification_refreshes_stale_format_on_same_address() {
+        let _lock = SCAN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let raw_addr = [1, 2, 3, 4, 5, 0xC6];
+        let other_addr = [9, 8, 7, 6, 5, 0xC4];
+        let current = [0x02, 0x01, 0x04, 0x05, 0xFF, 0x53, 0x52, 0x00, 0x00];
+        let legacy = [
+            0x02, 0x01, 0x06, 0x11, 0x07, 70, 153, 101, 152, 54, 53, 10, 191, 7, 75, 229, 24, 170, 251, 213, 77, 0x04,
+            0xFF, 0x18, 0xE1, 0x00,
+        ];
+
+        // Stored as Legacy, reflashed on the same FICR address to Current.
+        let mut slots = [
+            SlotState::Disconnected {
+                addr: raw_addr,
+                format: AdvFormat::Legacy,
+                format_verified: false,
+            },
+            SlotState::NoAddr,
+        ];
+
+        {
+            let _guard = set_watched_pending(&[Address::random(raw_addr)]);
+            PENDING_ADV_SEEN.reset();
+            PERIPHERAL_FOUND.reset();
+            // Unwatched peripheral in the same batch must not preempt the watched target.
+            ScanHandler.on_adv_packets(
+                [
+                    (Address::random(other_addr), &legacy[..], false),
+                    (Address::random(raw_addr), &current[..], false),
+                ]
+                .into_iter(),
+            );
+            assert_eq!(PERIPHERAL_FOUND.try_take(), None);
+            let seen = PENDING_ADV_SEEN.try_take().unwrap();
+            assert_eq!(seen, (raw_addr, 0, AdvFormat::Current));
+
+            let updates = reconcile_verified_peripheral(&mut slots, seen.0, seen.1, seen.2);
+            assert_eq!(updates.len(), 1);
+            assert_eq!(
+                (updates[0].peer_id, updates[0].is_valid, updates[0].address, updates[0].legacy),
+                (0, true, raw_addr, false)
+            );
+            assert_eq!(
+                slots[0],
+                SlotState::Disconnected {
+                    addr: raw_addr,
+                    format: AdvFormat::Current,
+                    format_verified: true,
+                }
+            );
+        }
+
+        // Session ends and peripheral is restored back to stock (Legacy) on the same address.
+        slots[0] = SlotState::Disconnected {
+            addr: raw_addr,
+            format: AdvFormat::Current,
+            format_verified: false,
+        };
+        {
+            let _guard = set_watched_pending(&[Address::random(raw_addr)]);
+            PENDING_ADV_SEEN.reset();
+            ScanHandler.on_adv_packets(core::iter::once((Address::random(raw_addr), &legacy[..], false)));
+            let seen = PENDING_ADV_SEEN.try_take().unwrap();
+            assert_eq!(seen, (raw_addr, 0, AdvFormat::Legacy));
+
+            let updates = reconcile_verified_peripheral(&mut slots, seen.0, seen.1, seen.2);
+            assert_eq!(updates.len(), 1);
+            assert!(updates[0].legacy);
+            assert_eq!(
+                slots[0],
+                SlotState::Disconnected {
+                    addr: raw_addr,
+                    format: AdvFormat::Legacy,
+                    format_verified: true,
+                }
+            );
+        }
+
+        // ADV_DIRECT_IND carries no AD data and is also sent by stock legacy peripherals:
+        // it must never flip a stored Legacy slot to Current or verify a format on its own.
+        slots[0] = SlotState::Disconnected {
+            addr: raw_addr,
+            format: AdvFormat::Legacy,
+            format_verified: false,
+        };
+        {
+            let _guard = set_watched_pending(&[Address::random(raw_addr)]);
+            PENDING_ADV_SEEN.reset();
+            PERIPHERAL_FOUND.reset();
+            ScanHandler.on_adv_packets(
+                [
+                    (Address::random(raw_addr), &[][..], true),
+                    (Address::random(raw_addr), &current[..], true),
+                ]
+                .into_iter(),
+            );
+            assert_eq!(PENDING_ADV_SEEN.try_take(), None);
+            assert_eq!(PERIPHERAL_FOUND.try_take(), None);
+            assert_eq!(
+                slots[0],
+                SlotState::Disconnected {
+                    addr: raw_addr,
+                    format: AdvFormat::Legacy,
+                    format_verified: false,
+                }
+            );
+
+            // Once the legacy peripheral falls back to undirected advertising, Legacy is kept.
+            ScanHandler.on_adv_packets(core::iter::once((Address::random(raw_addr), &legacy[..], false)));
+            let seen = PENDING_ADV_SEEN.try_take().unwrap();
+            assert_eq!(seen, (raw_addr, 0, AdvFormat::Legacy));
+            let updates = reconcile_verified_peripheral(&mut slots, seen.0, seen.1, seen.2);
+            assert!(updates.is_empty());
+            assert_eq!(
+                slots[0],
+                SlotState::Disconnected {
+                    addr: raw_addr,
+                    format: AdvFormat::Legacy,
+                    format_verified: true,
+                }
+            );
+        }
+
+        // Likewise, ADV_DIRECT_IND alone does not establish Current until decodable AD data arrives.
+        slots[0] = SlotState::Disconnected {
+            addr: raw_addr,
+            format: AdvFormat::Current,
+            format_verified: false,
+        };
+        {
+            let _guard = set_watched_pending(&[Address::random(raw_addr)]);
+            PENDING_ADV_SEEN.reset();
+            ScanHandler.on_adv_packets(core::iter::once((Address::random(raw_addr), &[][..], true)));
+            assert_eq!(PENDING_ADV_SEEN.try_take(), None);
+
+            ScanHandler.on_adv_packets(core::iter::once((Address::random(raw_addr), &current[..], false)));
+            let seen = PENDING_ADV_SEEN.try_take().unwrap();
+            assert_eq!(seen, (raw_addr, 0, AdvFormat::Current));
+            let updates = reconcile_verified_peripheral(&mut slots, seen.0, seen.1, seen.2);
+            assert!(updates.is_empty());
+            assert_eq!(
+                slots[0],
+                SlotState::Disconnected {
+                    addr: raw_addr,
+                    format: AdvFormat::Current,
+                    format_verified: true,
+                }
             );
         }
     }

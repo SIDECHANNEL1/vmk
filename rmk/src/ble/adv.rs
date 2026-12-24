@@ -10,11 +10,26 @@ use crate::ble::ExtAdvCmds;
 
 /// Company identifier marking an advertisement as RMK's own.
 const RMK_ADV_COMPANY_ID: u16 = 0x5253;
+/// Company identifier stock RMK split peripherals advertise under.
+const LEGACY_COMPANY_ID: u16 = 0xe118;
+/// The split service UUID stock peripherals advertise, in little-endian order.
+const LEGACY_SPLIT_SERVICE_UUID: [u8; 16] = [
+    0x46, 0x99, 0x65, 0x98, 0x36, 0x35, 0x0a, 0xbf, 0x07, 0x4b, 0xe5, 0x18, 0xaa, 0xfb, 0xd5, 0x4d,
+];
 
 // First payload byte of an RMK advertisement, naming the kind. This is wire
 // format between two RMK devices: append kinds, never renumber.
 const SPLIT_PERIPHERAL: u8 = 0;
 const DONGLE_SEEKING: u8 = 1;
+
+/// The advertisement wire format a split peripheral answered with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AdvFormat {
+    /// Current RMK advertisement (`0x5253` manufacturer data).
+    Current,
+    /// Stock RMK advertisement (split service UUID + `0xe118` manufacturer data).
+    Legacy,
+}
 
 /// An advertisement, named for the peer meant to answer it.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -72,25 +87,51 @@ impl Adv<'_> {
     /// Read an RMK advertisement out of a scan report, or `None` if the report
     /// is not one of ours.
     pub(crate) fn decode(adv_data: &[u8]) -> Option<Adv<'static>> {
+        Self::decode_report(adv_data).map(|(adv, _)| adv)
+    }
+
+    /// Read an RMK advertisement together with the wire format it used.
+    pub(crate) fn decode_report(adv_data: &[u8]) -> Option<(Adv<'static>, AdvFormat)> {
         let mut rest = adv_data;
-        loop {
+        let mut legacy_service = false;
+        let mut legacy_id = None;
+        while !rest.is_empty() {
             // Every AD structure is a length byte covering the type byte and the data.
             let (&len, tail) = rest.split_first()?;
             let (structure, tail) = tail.split_at_checked(len as usize)?;
             rest = tail;
-            // 0xFF is manufacturer-specific data: company id (little-endian), then us.
-            let [0xFF, lo, hi, payload @ ..] = structure else {
-                continue;
-            };
-            if u16::from_le_bytes([*lo, *hi]) != RMK_ADV_COMPANY_ID {
-                continue;
+            match structure {
+                // 0xFF is manufacturer-specific data: company id (little-endian), then payload.
+                [0xFF, lo, hi, payload @ ..] => {
+                    let company = u16::from_le_bytes([*lo, *hi]);
+                    if company == RMK_ADV_COMPANY_ID {
+                        return match payload {
+                            [SPLIT_PERIPHERAL, id] => Some((Adv::SplitPeripheral { id: *id }, AdvFormat::Current)),
+                            [DONGLE_SEEKING] => Some((Adv::DongleSeeking, AdvFormat::Current)),
+                            // A kind only a newer firmware knows.
+                            _ => None,
+                        };
+                    }
+                    if company == LEGACY_COMPANY_ID
+                        && let [id] = payload
+                    {
+                        legacy_id = Some(*id);
+                    }
+                }
+                // 0x06/0x07: incomplete/complete list of 128-bit service UUIDs.
+                [ty, uuids @ ..]
+                    if (*ty == 0x06 || *ty == 0x07)
+                        && uuids.as_chunks::<16>().0.contains(&LEGACY_SPLIT_SERVICE_UUID) =>
+                {
+                    legacy_service = true;
+                }
+                _ => {}
             }
-            return match payload {
-                [SPLIT_PERIPHERAL, id] => Some(Adv::SplitPeripheral { id: *id }),
-                [DONGLE_SEEKING] => Some(Adv::DongleSeeking),
-                // A kind only a newer firmware knows.
-                _ => None,
-            };
+        }
+        if legacy_service && let Some(id) = legacy_id {
+            Some((Adv::SplitPeripheral { id }, AdvFormat::Legacy))
+        } else {
+            None
         }
     }
 
@@ -149,7 +190,7 @@ mod tests {
     use rmk_types::ble::BLE_ADV_NAME_MAX_LEN;
     use trouble_host::prelude::{Address, Advertisement, PhyKind};
 
-    use super::Adv;
+    use super::{Adv, AdvFormat};
 
     #[test]
     fn legacy_advertisements_use_1m_and_fit_the_payload_budget() {
@@ -234,5 +275,62 @@ mod tests {
         assert_eq!(Adv::decode(&[0x04, 0xFF, 0x53, 0x52, 0x7F]), None);
         // A length running past the end of the report.
         assert_eq!(Adv::decode(&[0x02, 0x01, 0x04, 0x09, 0xFF, 0x53]), None);
+    }
+
+    #[test]
+    fn legacy_stock_split_advertisement_decodes_with_legacy_format() {
+        // Exact layout from the stock peripheral's get_peri_advertiser:
+        // Flags, ServiceUuids128(4dd5fbaa-18e5-4b07-bf0a-353698659946), company 0xe118 + [id].
+        let data = [
+            0x02, 0x01, 0x06, 0x11, 0x07, 70, 153, 101, 152, 54, 53, 10, 191, 7, 75, 229, 24, 170, 251, 213, 77, 0x04,
+            0xFF, 0x18, 0xE1, 0x02,
+        ];
+        assert_eq!(
+            Adv::decode_report(&data),
+            Some((Adv::SplitPeripheral { id: 2 }, AdvFormat::Legacy))
+        );
+        assert_eq!(Adv::decode(&data), Some(Adv::SplitPeripheral { id: 2 }));
+    }
+
+    #[test]
+    fn current_split_advertisement_decodes_with_current_format() {
+        for id in [0, 2, 255] {
+            let mut buf = [0; 31];
+            let Advertisement::ConnectableScannableUndirected { adv_data, .. } =
+                Adv::SplitPeripheral { id }.build(&mut buf).unwrap()
+            else {
+                panic!("split peripherals must use undirected advertising");
+            };
+            assert_eq!(
+                Adv::decode_report(adv_data),
+                Some((Adv::SplitPeripheral { id }, AdvFormat::Current))
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_split_advertisement_requires_both_uuid_and_company_id() {
+        let mut wrong_uuid = [
+            0x02, 0x01, 0x06, 0x11, 0x07, 70, 153, 101, 152, 54, 53, 10, 191, 7, 75, 229, 24, 170, 251, 213, 77, 0x04,
+            0xFF, 0x18, 0xE1, 0x02,
+        ];
+        wrong_uuid[5] ^= 0xFF;
+        assert_eq!(Adv::decode_report(&wrong_uuid), None);
+
+        let wrong_company = [
+            0x02, 0x01, 0x06, 0x11, 0x07, 70, 153, 101, 152, 54, 53, 10, 191, 7, 75, 229, 24, 170, 251, 213, 77, 0x04,
+            0xFF, 0x18, 0xE2, 0x02,
+        ];
+        assert_eq!(Adv::decode_report(&wrong_company), None);
+
+        // Stock firmware pads the 31-byte advertisement buffer; trailing zero
+        // structures must not stop the decode.
+        let mut padded = [0u8; 31];
+        padded[..26].copy_from_slice(&wrong_company[..26]);
+        padded[24] = 0xE1;
+        assert_eq!(
+            Adv::decode_report(&padded),
+            Some((Adv::SplitPeripheral { id: 2 }, AdvFormat::Legacy))
+        );
     }
 }

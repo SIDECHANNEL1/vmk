@@ -13,3 +13,4 @@ map = """
 
 [rmk]
 num_ble_profiles = 5
+split_central_sleep_timeout_seconds = 600

@@ -1,4 +1,5 @@
 pub mod central;
+pub(crate) mod legacy;
 pub mod peripheral;
 
 use postcard::experimental::max_size::MaxSize;
@@ -14,6 +15,8 @@ pub struct PeerAddress {
     pub peer_id: u8,
     pub is_valid: bool,
     pub address: [u8; 6],
+    /// True when the link uses the stock (legacy) split protocol.
+    pub legacy: bool,
 }
 
 impl PeerAddress {
@@ -22,6 +25,21 @@ impl PeerAddress {
             peer_id,
             is_valid,
             address,
+            legacy: false,
+        }
+    }
+
+    pub(crate) fn new_with_format(
+        peer_id: u8,
+        is_valid: bool,
+        address: [u8; 6],
+        format: crate::ble::adv::AdvFormat,
+    ) -> Self {
+        Self {
+            peer_id,
+            is_valid,
+            address,
+            legacy: format == crate::ble::adv::AdvFormat::Legacy,
         }
     }
 }

@@ -11,6 +11,7 @@ pub(crate) const NUM_TOUCHPAD: usize = 1;
 const LOWER: KeyAction = KeyAction::Single(Action::TriLayerLower);
 const UPPER: KeyAction = KeyAction::Single(Action::TriLayerUpper);
 const BT_CLR: KeyAction = KeyAction::Single(Action::User(NUM_BLE_PROFILES as u8 + 2));
+const CTRL_GUI: ModifierCombination = ModifierCombination::new().with_left_ctrl(true).with_left_gui(true);
 
 /// Default Toucan 2 42-key keymap (BASE=0, NAV=1, SYM=2, ADJ=3, MOU=4).
 ///
@@ -65,7 +66,7 @@ pub const fn get_default_keymap() -> [[[KeyAction; COL]; ROW]; NUM_LAYER] {
 /// - `Tap` / `Hold`: left click / drag.
 /// - `TwoFingerTap`: right click; `TwoFingerDoubleTap`: F19 Smart Zoom marker.
 /// - `PinchOut` / `PinchIn`: Ctrl+= / Ctrl+- (swaps to Cmd+= / Cmd+- when CG swap is on).
-/// - `ThreeFingerSwipe*`: Ctrl+Arrows (macOS Spaces / Mission Control when CG swap is on).
+/// - `ThreeFingerSwipe*`: Ctrl+GUI+Arrows (symmetric under Ctrl/GUI swap, matching `vmk-toucan2/src/cg_swipe.c` macOS mode).
 pub const fn get_default_touch_map() -> [[TouchAction; NUM_TOUCHPAD]; NUM_LAYER] {
     let base = TouchAction::new()
         .with(TouchGesture::Touch, mo!(4))
@@ -76,19 +77,10 @@ pub const fn get_default_touch_map() -> [[TouchAction; NUM_TOUCHPAD]; NUM_LAYER]
         .with(TouchGesture::ThreeFingerTap, k!(MouseBtn3))
         .with(TouchGesture::PinchOut, wm!(Equal, ModifierCombination::LCTRL))
         .with(TouchGesture::PinchIn, wm!(Minus, ModifierCombination::LCTRL))
-        .with(TouchGesture::ThreeFingerSwipeUp, wm!(Up, ModifierCombination::LCTRL))
-        .with(
-            TouchGesture::ThreeFingerSwipeDown,
-            wm!(Down, ModifierCombination::LCTRL),
-        )
-        .with(
-            TouchGesture::ThreeFingerSwipeLeft,
-            wm!(Left, ModifierCombination::LCTRL),
-        )
-        .with(
-            TouchGesture::ThreeFingerSwipeRight,
-            wm!(Right, ModifierCombination::LCTRL),
-        );
+        .with(TouchGesture::ThreeFingerSwipeUp, wm!(Up, CTRL_GUI))
+        .with(TouchGesture::ThreeFingerSwipeDown, wm!(Down, CTRL_GUI))
+        .with(TouchGesture::ThreeFingerSwipeLeft, wm!(Left, CTRL_GUI))
+        .with(TouchGesture::ThreeFingerSwipeRight, wm!(Right, CTRL_GUI));
 
     [
         [base],
