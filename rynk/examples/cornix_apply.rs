@@ -6,11 +6,14 @@
 //! - `unlock-boot`: poll the lock challenge every 150 ms while the user holds
 //!   the challenge keys, then request a jump into the UF2 bootloader.
 //! - `dump`: read back every key action for the reported geometry.
+//! - `peripheral`: print capabilities, per-slot split peripheral status for
+//!   slots 0..3, and the full connection status.
 //!
 //! ```text
 //! cargo run -p rynk --example cornix_apply -- status
 //! cargo run -p rynk --example cornix_apply -- unlock-boot
 //! cargo run -p rynk --example cornix_apply -- dump
+//! cargo run -p rynk --example cornix_apply -- peripheral
 //! ```
 
 use std::time::{Duration, Instant};
@@ -40,8 +43,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mode = std::env::args().nth(1).unwrap_or_else(|| "status".to_string());
     match mode.as_str() {
-        "status" | "unlock-boot" | "dump" => run(&mode).await,
-        other => Err(format!("unknown mode {other:?}; use status (default), unlock-boot, or dump").into()),
+        "status" | "unlock-boot" | "dump" | "peripheral" => run(&mode).await,
+        other => Err(format!("unknown mode {other:?}; use status (default), unlock-boot, dump, or peripheral").into()),
     }
 }
 
@@ -70,6 +73,10 @@ async fn run(mode: &str) -> Result<(), Box<dyn std::error::Error>> {
             Either::First(err) => Err(format!("link died during dump: {err}").into()),
             Either::Second(res) => res,
         },
+        "peripheral" => match select(driver.run(&client), print_peripheral(&client)).await {
+            Either::First(err) => Err(format!("link died during peripheral status: {err}").into()),
+            Either::Second(res) => res,
+        },
         "unlock-boot" => {
             let outcome = match select(driver.run(&client), unlock_and_jump(&client)).await {
                 Either::First(err) => Err(format!("link died before unlock: {err}").into()),
@@ -96,6 +103,22 @@ async fn print_status(client: &Client) -> Result<(), Box<dyn std::error::Error>>
         caps.num_layers, caps.num_rows, caps.num_cols, caps.ble_enabled
     );
     info!("lock_status: {lock:?}");
+    Ok(())
+}
+
+async fn print_peripheral(client: &Client) -> Result<(), Box<dyn std::error::Error>> {
+    let version = client.get_version().await?;
+    let caps = client.get_capabilities().await?;
+    info!("protocol v{}.{}", version.major, version.minor);
+    info!("capabilities: {caps:?}");
+    for slot in 0..3u8 {
+        match client.get_peripheral_status(slot).await {
+            Ok(status) => info!("peripheral slot {slot}: {status:?}"),
+            Err(err) => info!("peripheral slot {slot}: error: {err}"),
+        }
+    }
+    let connection = client.get_connection_status().await?;
+    info!("connection_status: {connection:?}");
     Ok(())
 }
 
