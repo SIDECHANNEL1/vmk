@@ -59,8 +59,8 @@ sha256_file() {
 
 # Validate a UF2 file using python3.
 # Args: path mode
-#   mode="firmware": magic + family 0xADA52840 + range 0x00001000..0x000A0000
-#   mode="restore":  magic + family 0xADA52840 + range 0x00001000..0x000F4000
+#   mode="firmware": magic + 256B flash payloads + family 0xADA52840 + range 0x00001000..0x000A0000
+#   mode="restore":  magic + 256B flash payloads + family 0xADA52840/0x28860044 + range 0x00001000..0x000F4000
 #   mode="backup":   magic + non-zero size + valid 512-byte blocks
 validate_uf2() {
     local uf2_path="$1"
@@ -73,8 +73,11 @@ import sys
 UF2_MAGIC_START0 = 0x0A324655
 UF2_MAGIC_START1 = 0x9E5D5157
 UF2_MAGIC_END = 0x0AB16F30
+UF2_FLAG_NOFLASH = 0x00000001
 UF2_FLAG_FAMILY_ID = 0x00002000
 NRF52840_FAMILY_ID = 0xADA52840
+XIAO_NRF52840_FAMILY_ID = 0x28860044
+RESTORE_FAMILY_IDS = (NRF52840_FAMILY_ID, XIAO_NRF52840_FAMILY_ID)
 
 path = sys.argv[1]
 mode = sys.argv[2]
@@ -92,6 +95,7 @@ if size % 512 != 0:
     sys.exit(1)
 
 expected_blocks = size // 512
+flash_blocks = 0
 min_addr = None
 max_end = None
 families = set()
@@ -111,7 +115,8 @@ with open(path, "rb") as f:
                 f"start=0x{magic0:08x}/0x{magic1:08x}, end=0x{magic_end:08x}\n"
             )
             sys.exit(1)
-        if payload_size == 0 or payload_size > 476:
+        is_noflash = (flags & UF2_FLAG_NOFLASH) != 0
+        if payload_size > 476 or (not is_noflash and payload_size == 0):
             sys.stderr.write(
                 f"error: invalid UF2 payload size ({payload_size}) at block {idx} in {path}\n"
             )
@@ -137,11 +142,21 @@ with open(path, "rb") as f:
                 )
                 sys.exit(1)
             seen_blocks.add(block_no)
+        if is_noflash:
+            continue
+        if mode in ("firmware", "restore") and payload_size != 256:
+            sys.stderr.write(
+                f"error: invalid UF2 flash payload size ({payload_size}, expected 256) at block {idx} in {path}\n"
+            )
+            sys.exit(1)
+        flash_blocks += 1
         if mode in ("firmware", "restore"):
-            if (flags & UF2_FLAG_FAMILY_ID) == 0 or family_id != NRF52840_FAMILY_ID:
+            allowed_families = (NRF52840_FAMILY_ID,) if mode == "firmware" else RESTORE_FAMILY_IDS
+            if (flags & UF2_FLAG_FAMILY_ID) == 0 or family_id not in allowed_families:
+                expected_desc = "/".join(f"0x{fid:08x}" for fid in allowed_families)
                 sys.stderr.write(
                     f"error: unexpected UF2 family ID at block {idx} in {path}: "
-                    f"flags=0x{flags:08x}, family=0x{family_id:08x} (expected 0x{NRF52840_FAMILY_ID:08x})\n"
+                    f"flags=0x{flags:08x}, family=0x{family_id:08x} (expected {expected_desc})\n"
                 )
                 sys.exit(1)
         if flags & UF2_FLAG_FAMILY_ID:
@@ -162,6 +177,10 @@ if declared_num_blocks is not None and declared_num_blocks > 0 and (
     )
     sys.exit(1)
 
+if mode in ("firmware", "restore") and flash_blocks == 0:
+    sys.stderr.write(f"error: UF2 file contains no flashable blocks: {path}\n")
+    sys.exit(1)
+
 if mode == "firmware":
     lower, upper = 0x00001000, 0x000A0000
     if min_addr < lower or max_end > upper:
@@ -180,9 +199,10 @@ elif mode == "restore":
         sys.exit(1)
 
 fam_desc = ",".join(f"0x{fid:08X}" for fid in sorted(families)) if families else "none"
+range_desc = f"0x{min_addr:08x}..0x{max_end:08x}" if min_addr is not None else "none"
 print(
     f"{expected_blocks} blocks, {size} bytes, family {fam_desc}, "
-    f"range 0x{min_addr:08x}..0x{max_end:08x}"
+    f"range {range_desc}"
 )
 PY
 }
@@ -279,6 +299,7 @@ perform_backup() {
     local side="$1"
     local mount_dir="$2"
     local backup_root="$3"
+    local validate_mode="${4:-backup}"
 
     local src_uf2="${mount_dir}/CURRENT.UF2"
     local src_info="${mount_dir}/INFO_UF2.TXT"
@@ -307,7 +328,7 @@ perform_backup() {
     cp "${src_uf2}" "${dst_uf2}"
 
     local uf2_meta
-    uf2_meta="$(validate_uf2 "${dst_uf2}" backup)"
+    uf2_meta="$(validate_uf2 "${dst_uf2}" "${validate_mode}")"
 
     local src_sha dst_sha info_sha
     src_sha="$(sha256_file "${src_uf2}")"
@@ -467,7 +488,7 @@ main() {
         backup-only)
             local mount_dir
             mount_dir="$(resolve_single_mount "${explicit_mount}")"
-            perform_backup "${side}" "${mount_dir}" "${backup_dir}"
+            perform_backup "${side}" "${mount_dir}" "${backup_dir}" backup
             ;;
         flash)
             local uf2_path="${DIST_DIR}/toucan2_${side}.uf2"
@@ -483,7 +504,7 @@ main() {
             echo "Validated bootloader mount: ${mount_dir}"
 
             if (( skip_backup == 0 )); then
-                perform_backup "${side}" "${mount_dir}" "${backup_dir}"
+                perform_backup "${side}" "${mount_dir}" "${backup_dir}" restore
             else
                 echo "WARNING: --skip-backup set; skipping CURRENT.UF2 backup."
             fi
