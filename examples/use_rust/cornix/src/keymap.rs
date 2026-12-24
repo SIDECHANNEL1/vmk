@@ -49,7 +49,7 @@ pub const fn get_default_keymap() -> [[[KeyAction; COL]; ROW]; NUM_LAYER] {
         ],
         // Layer 1: Num
         [
-            [k!(Tab),  k!(Kc1), k!(Kc2), k!(Kc3), k!(Kc4), k!(Kc5), a!(No), k!(Backspace), shifted!(Kc5), wm!(Kc8, ModifierCombination::RGUI), shifted!(Equal), k!(Equal), k!(Kc6), a!(No)],
+            [k!(Tab),  k!(Kc1), k!(Kc2), k!(Kc3), k!(Kc4), k!(Kc5), a!(No), k!(Backspace), shifted!(Kc5), wm!(Kc8, ModifierCombination::LGUI), shifted!(Equal), k!(Equal), k!(Kc6), a!(No)],
             [to!(4),   k!(Kc1), k!(Kc2), k!(Kc3), k!(Kc4), k!(Kc5), a!(No), a!(Transparent), k!(Kc0), k!(Kc9), k!(Kc8), k!(Kc7), k!(Kc6), a!(Transparent)],
             [k!(CapsLock), a!(No) /* &studio_unlock */, a!(Transparent), a!(Transparent), a!(Transparent), a!(Transparent), a!(Transparent), a!(Transparent), k!(Slash), k!(Dot), k!(Comma), a!(Transparent), a!(Transparent), a!(No)],
             [a!(Transparent), a!(Transparent), a!(Transparent), k!(LGui), a!(Transparent), k!(Space), a!(No), a!(Transparent), a!(Transparent), a!(Transparent), k!(RAlt), a!(Transparent), k!(Enter), a!(No)],
