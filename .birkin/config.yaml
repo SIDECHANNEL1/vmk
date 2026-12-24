@@ -54,11 +54,11 @@ verify:
       kind: test
       timeout_seconds: 180
     - name: test-rmk-vmk-no-ble
-      cmd: "cargo nextest run --manifest-path rmk/Cargo.toml --no-default-features --features log,split,display,sharp_memory,rynk,storage --lib -E 'test(/sharp_memory|iqs5xx|touch|ctrl_gui_swap/)'"
+      cmd: "cargo nextest run --manifest-path rmk/Cargo.toml --no-default-features --features log,split,display,sharp_memory,rynk,storage --lib -E 'test(/sharp_memory|iqs5xx|touch|ctrl_gui_swap|legacy/)'"
       kind: test
       timeout_seconds: 180
     - name: test-rmk-vmk-ble
-      cmd: "cargo nextest run --manifest-path rmk/Cargo.toml --no-default-features --features log,split,display,sharp_memory,rynk,storage,_ble --lib -E 'test(/sharp_memory|iqs5xx|touch|ctrl_gui_swap/)'"
+      cmd: "cargo nextest run --manifest-path rmk/Cargo.toml --no-default-features --features log,split,display,sharp_memory,rynk,storage,_ble --lib -E 'test(/sharp_memory|iqs5xx|touch|ctrl_gui_swap|legacy/)'"
       kind: test
       timeout_seconds: 180
     - name: build-toucan2-uf2
