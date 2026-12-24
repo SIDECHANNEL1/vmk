@@ -6,6 +6,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CRATE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 OUT_DIR="${1:-${CRATE_DIR}/dist}"
 mkdir -p "${OUT_DIR}"
+OUT_DIR="$(CDPATH='' cd -- "${OUT_DIR}" && pwd)"
 
 if [[ -z "${CC_thumbv7em_none_eabihf:-}" ]] && ! command -v arm-none-eabi-gcc >/dev/null 2>&1; then
     ZEPHYR_GCC=""

@@ -33,7 +33,7 @@ Pure-Rust split BLE/USB firmware for the **Cornix LP** keyboard (two Ebyte E73-2
   - `0x000D4000..0x000F4000` (128 KiB, 32 x 4 KiB sectors): `StorageConfig` persistent storage
   - `0x000F4000..0x00100000` (48 KiB): nrfmicro / Adafruit nRF52 UF2 `boot_partition`
 - **SoftDevice region reclaim (`0x00001000..0x00027000`):** RMK (`nrf-sdc`) links directly at `0x00001000`. Flashing a `0x00001000`-based UF2 overwrites any pre-flashed Nordic S140 SoftDevice image in `0x00001000..0x00027000`.
-- **Backing up and restoring `CURRENT.UF2`:** Always keep the verified `CURRENT.UF2` backup captured before the first flash. To return to a SoftDevice-dependent firmware later, run `./scripts/flash-uf2.sh --restore BACKUP_DIR/CURRENT.UF2` (which writes the file as `RESTORE.UF2` on the UF2 volume so it does not collide with GhostFAT's read-only virtual `CURRENT.UF2` entry).
+- **Backing up and restoring `CURRENT.UF2`:** Always keep the verified `CURRENT.UF2` backup captured before the first flash. To return to a SoftDevice-dependent firmware later, run `bash examples/use_rust/cornix/scripts/flash-uf2.sh --restore BACKUP_DIR/CURRENT.UF2` from the repository root (which writes the file as `RESTORE.UF2` on the UF2 volume so it does not collide with GhostFAT's read-only virtual `CURRENT.UF2` entry).
 
 ## Build UF2 Images
 
@@ -54,6 +54,8 @@ All generated UF2 blocks use nRF52840 family ID `0xADA52840` and are verified to
 Use `scripts/flash-uf2.sh` to validate local UF2 and `.sha256` sidecar artifacts, capture a SHA-256-verified `CURRENT.UF2` backup before writing, and perform a single clean copy to the bootloader volume:
 
 ```bash
+cd examples/use_rust/cornix
+
 # Check mounted nRF52840 UF2 bootloader volume and verify dist/ UF2 + .sha256 artifacts
 ./scripts/flash-uf2.sh --check
 

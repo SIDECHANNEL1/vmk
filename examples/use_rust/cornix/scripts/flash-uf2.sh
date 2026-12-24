@@ -122,6 +122,8 @@ expected_blocks = size // 512
 min_addr = None
 max_end = None
 families = set()
+declared_num_blocks = None
+seen_blocks = set()
 
 with open(path, "rb") as f:
     for idx in range(expected_blocks):
@@ -141,6 +143,27 @@ with open(path, "rb") as f:
                 f"error: invalid UF2 payload size ({payload_size}) at block {idx} in {path}\n"
             )
             sys.exit(1)
+        if declared_num_blocks is None:
+            declared_num_blocks = num_blocks
+        elif num_blocks != declared_num_blocks:
+            sys.stderr.write(
+                f"error: inconsistent UF2 num_blocks at block {idx} in {path}: "
+                f"got {num_blocks}, expected {declared_num_blocks}\n"
+            )
+            sys.exit(1)
+        if declared_num_blocks > 0:
+            if block_no >= declared_num_blocks:
+                sys.stderr.write(
+                    f"error: UF2 block_no ({block_no}) out of range 0..{declared_num_blocks - 1} "
+                    f"at block {idx} in {path}\n"
+                )
+                sys.exit(1)
+            if block_no in seen_blocks:
+                sys.stderr.write(
+                    f"error: duplicate UF2 block_no ({block_no}) at block {idx} in {path}\n"
+                )
+                sys.exit(1)
+            seen_blocks.add(block_no)
         if mode in ("firmware", "restore"):
             if (flags & UF2_FLAG_FAMILY_ID) == 0 or family_id != NRF52840_FAMILY_ID:
                 sys.stderr.write(
@@ -155,6 +178,16 @@ with open(path, "rb") as f:
             min_addr = target_addr
         if max_end is None or end_addr > max_end:
             max_end = end_addr
+
+if declared_num_blocks is not None and declared_num_blocks > 0 and (
+    declared_num_blocks != expected_blocks or len(seen_blocks) != declared_num_blocks
+):
+    sys.stderr.write(
+        f"error: incomplete UF2 block coverage in {path}: "
+        f"found {len(seen_blocks)} unique block(s) across {expected_blocks} block(s), "
+        f"declared {declared_num_blocks}\n"
+    )
+    sys.exit(1)
 
 if mode == "firmware":
     lower, upper = 0x00001000, 0x000D4000
@@ -277,10 +310,18 @@ perform_backup() {
     [[ -f "${src_info}" ]] || die "INFO_UF2.TXT missing at ${mount_dir}"
     [[ -f "${src_uf2}" ]] || die "CURRENT.UF2 missing at ${mount_dir}; refusing to proceed without a valid backup"
 
-    local stamp
+    mkdir -p "${backup_root}"
+
+    local stamp base_dir dest_dir suffix
     stamp="$(date -u +%Y%m%dT%H%M%SZ)"
-    local dest_dir="${backup_root}/${stamp}-${side}"
-    mkdir -p "${dest_dir}"
+    base_dir="${backup_root}/${stamp}-${side}"
+    dest_dir="${base_dir}"
+    suffix=1
+    while ! mkdir "${dest_dir}" 2>/dev/null; do
+        [[ -e "${dest_dir}" || -L "${dest_dir}" ]] || die "failed to create backup directory: ${dest_dir}"
+        dest_dir="${base_dir}-${suffix}"
+        suffix=$((suffix + 1))
+    done
 
     local dst_uf2="${dest_dir}/CURRENT.UF2"
     local dst_info="${dest_dir}/INFO_UF2.TXT"

@@ -1,7 +1,9 @@
+use core::cell::Cell;
 use core::fmt::Debug;
 use core::future::{Future, poll_fn};
 
 use embassy_embedded_hal::adapter::BlockingAsync;
+use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
 use embassy_sync::channel::{Channel, TrySendError};
 use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
@@ -96,6 +98,139 @@ pub(crate) fn read(key: StorageKey) -> impl Future<Output = Result<Option<Storag
 /// Erase everything and reboot. Fire and forget.
 pub(crate) fn reset() -> impl Future<Output = ()> {
     FLASH_CHANNEL.send((FlashOperationMessage::Reset, None))
+}
+
+/// Persistence baseline for the per-endpoint Ctrl/GUI swap bitmask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CtrlGuiSwapPersistence {
+    /// Flash state is known (`0` when absent or cleared), and `failed_snapshot`
+    /// retains the latest mask snapshot whose acknowledged write failed.
+    Synced {
+        last_stored: u16,
+        failed_snapshot: Option<u16>,
+    },
+    /// Initial boot read failed; `dirty_bits` tracks endpoints modified in RAM since boot
+    /// so untouched endpoints are recovered from flash before permitting whole-mask writes.
+    Unrestored { dirty_bits: u16 },
+}
+
+static CTRL_GUI_SWAP_PERSISTENCE: BlockingMutex<crate::RawMutex, Cell<CtrlGuiSwapPersistence>> = BlockingMutex::new(
+    Cell::new(CtrlGuiSwapPersistence::Synced {
+        last_stored: 0,
+        failed_snapshot: None,
+    }),
+);
+
+fn set_ctrl_gui_swap_persistence(state: CtrlGuiSwapPersistence) {
+    CTRL_GUI_SWAP_PERSISTENCE.lock(|cell| cell.set(state));
+}
+
+#[cfg(test)]
+pub(crate) static CTRL_GUI_SWAP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn reset_ctrl_gui_swap_persistence_for_test() {
+    set_ctrl_gui_swap_persistence(CtrlGuiSwapPersistence::Synced {
+        last_stored: 0,
+        failed_snapshot: None,
+    });
+}
+
+/// Bitmask bit corresponding to the currently active endpoint (USB or selected BLE profile).
+pub(crate) fn active_ctrl_gui_swap_bit() -> u16 {
+    let status = crate::state::current_connection_status();
+    let slot = match status.decide_active().unwrap_or(status.preferred) {
+        ConnectionType::Usb => 0,
+        ConnectionType::Ble => status.selected.saturating_add(1).min(15),
+    };
+    1u16 << slot
+}
+
+/// Persist the Ctrl/GUI swap bitmask after modifying `touched_bit` in RAM.
+///
+/// If the initial restore failed at boot, retries reading [`StorageKey::CtrlGuiSwapMask`] first
+/// and merges untouched endpoint bits before permitting a whole-mask write. Uses acknowledged
+/// writes and compares against the last confirmed flash value so failed writes stay retryable.
+pub(crate) async fn persist_ctrl_gui_swap(touched_bit: u16) {
+    let last_stored = match CTRL_GUI_SWAP_PERSISTENCE.lock(|cell| {
+        let state = match cell.get() {
+            CtrlGuiSwapPersistence::Synced {
+                last_stored,
+                failed_snapshot,
+            } => CtrlGuiSwapPersistence::Synced {
+                last_stored,
+                failed_snapshot,
+            },
+            CtrlGuiSwapPersistence::Unrestored { dirty_bits } => CtrlGuiSwapPersistence::Unrestored {
+                dirty_bits: dirty_bits | touched_bit,
+            },
+        };
+        cell.set(state);
+        state
+    }) {
+        CtrlGuiSwapPersistence::Synced { last_stored, .. } => last_stored,
+        CtrlGuiSwapPersistence::Unrestored { .. } => {
+            let stored_mask = match read(StorageKey::CtrlGuiSwapMask).await {
+                Ok(Some(StorageValue::CtrlGuiSwapMask(mask))) => mask,
+                Ok(None) => 0,
+                Ok(Some(_)) | Err(()) => {
+                    warn!("Deferring Ctrl/GUI swap persistence until stored mask can be read");
+                    return;
+                }
+            };
+            CTRL_GUI_SWAP_PERSISTENCE.lock(|cell| match cell.get() {
+                CtrlGuiSwapPersistence::Synced { last_stored, .. } => last_stored,
+                CtrlGuiSwapPersistence::Unrestored { dirty_bits } => {
+                    let ram_mask = crate::state::ctrl_gui_swap_mask();
+                    let merged = (stored_mask & !dirty_bits) | (ram_mask & dirty_bits);
+                    crate::state::set_ctrl_gui_swap_mask(merged);
+                    cell.set(CtrlGuiSwapPersistence::Synced {
+                        last_stored: stored_mask,
+                        failed_snapshot: (merged != stored_mask).then_some(merged),
+                    });
+                    stored_mask
+                }
+            })
+        }
+    };
+
+    let target = crate::state::ctrl_gui_swap_mask();
+    if target == last_stored {
+        CTRL_GUI_SWAP_PERSISTENCE.lock(|cell| {
+            if let CtrlGuiSwapPersistence::Synced { last_stored, .. } = cell.get()
+                && last_stored == target
+            {
+                cell.set(CtrlGuiSwapPersistence::Synced {
+                    last_stored,
+                    failed_snapshot: None,
+                });
+            }
+        });
+        return;
+    }
+
+    match store(StorageItem::CtrlGuiSwapMask(target)).await {
+        Ok(_) => {
+            CTRL_GUI_SWAP_PERSISTENCE.lock(|cell| {
+                if matches!(cell.get(), CtrlGuiSwapPersistence::Synced { .. }) {
+                    cell.set(CtrlGuiSwapPersistence::Synced {
+                        last_stored: target,
+                        failed_snapshot: None,
+                    });
+                }
+            });
+        }
+        Err(()) => {
+            CTRL_GUI_SWAP_PERSISTENCE.lock(|cell| {
+                if let CtrlGuiSwapPersistence::Synced { last_stored, .. } = cell.get() {
+                    cell.set(CtrlGuiSwapPersistence::Synced {
+                        last_stored,
+                        failed_snapshot: Some(target),
+                    });
+                }
+            });
+        }
+    }
 }
 
 /// The most one user slot holds. Changing it reframes stored values, but the new
@@ -462,6 +597,10 @@ impl<F: AsyncNorFlash> Storage<F> {
             storage.flash = MapStorage::new(raw, MapConfig::new(storage_range), cache());
             let _ = storage.put(StorageItem::StorageConfig(SCHEMA_HASH)).await;
             crate::state::set_ctrl_gui_swap_mask(0);
+            set_ctrl_gui_swap_persistence(CtrlGuiSwapPersistence::Synced {
+                last_stored: 0,
+                failed_snapshot: None,
+            });
             // The erase already handed the compiled-in layout the win: reads miss and the RAM
             // defaults stand, so there is nothing for `clear_layout` to overwrite.
         } else {
@@ -469,11 +608,31 @@ impl<F: AsyncNorFlash> Storage<F> {
             {
                 storage.clear_layout = storage_config.clear_layout;
             }
-            let mask = match storage.fetch(StorageKey::CtrlGuiSwapMask).await {
-                Ok(Some(StorageValue::CtrlGuiSwapMask(mask))) => mask,
-                _ => 0,
-            };
-            crate::state::set_ctrl_gui_swap_mask(mask);
+            let mut mask_read = storage.fetch(StorageKey::CtrlGuiSwapMask).await;
+            if mask_read.is_err() {
+                mask_read = storage.fetch(StorageKey::CtrlGuiSwapMask).await;
+            }
+            match mask_read {
+                Ok(Some(StorageValue::CtrlGuiSwapMask(mask))) => {
+                    crate::state::set_ctrl_gui_swap_mask(mask);
+                    set_ctrl_gui_swap_persistence(CtrlGuiSwapPersistence::Synced {
+                        last_stored: mask,
+                        failed_snapshot: None,
+                    });
+                }
+                Ok(None) => {
+                    crate::state::set_ctrl_gui_swap_mask(0);
+                    set_ctrl_gui_swap_persistence(CtrlGuiSwapPersistence::Synced {
+                        last_stored: 0,
+                        failed_snapshot: None,
+                    });
+                }
+                Ok(Some(_)) | Err(()) => {
+                    warn!("Failed to read CtrlGuiSwapMask at boot; deferring whole-mask writes until recovered");
+                    crate::state::set_ctrl_gui_swap_mask(0);
+                    set_ctrl_gui_swap_persistence(CtrlGuiSwapPersistence::Unrestored { dirty_bits: 0 });
+                }
+            }
         }
 
         storage
@@ -1096,13 +1255,71 @@ mod tests {
         });
     }
 
-    static CTRL_GUI_SWAP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     struct ResetCtrlGuiSwapMask;
 
     impl Drop for ResetCtrlGuiSwapMask {
         fn drop(&mut self) {
             crate::state::set_ctrl_gui_swap_mask(0);
+            reset_ctrl_gui_swap_persistence_for_test();
+        }
+    }
+
+    #[derive(Clone)]
+    struct FailableReadFlash {
+        inner: Part,
+        reads: std::rc::Rc<Cell<usize>>,
+        fail_after_reads: std::rc::Rc<Cell<Option<usize>>>,
+    }
+
+    impl FailableReadFlash {
+        fn new(inner: Part) -> Self {
+            Self {
+                inner,
+                reads: std::rc::Rc::new(Cell::new(0)),
+                fail_after_reads: std::rc::Rc::new(Cell::new(None)),
+            }
+        }
+
+        fn reads(&self) -> usize {
+            self.reads.get()
+        }
+
+        fn set_fail_after_reads(&self, limit: Option<usize>) {
+            self.fail_after_reads.set(limit);
+        }
+    }
+
+    impl embedded_storage::nor_flash::ErrorType for FailableReadFlash {
+        type Error = NorFlashErrorKind;
+    }
+
+    impl embedded_storage::nor_flash::ReadNorFlash for FailableReadFlash {
+        const READ_SIZE: usize = <Part as embedded_storage::nor_flash::ReadNorFlash>::READ_SIZE;
+
+        fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Self::Error> {
+            let next = self.reads.get() + 1;
+            self.reads.set(next);
+            if self.fail_after_reads.get().is_some_and(|limit| next > limit) {
+                return Err(NorFlashErrorKind::Other);
+            }
+            self.inner.read(offset, bytes)
+        }
+
+        fn capacity(&self) -> usize {
+            self.inner.capacity()
+        }
+    }
+
+    impl NorFlash for FailableReadFlash {
+        const WRITE_SIZE: usize = <Part as NorFlash>::WRITE_SIZE;
+        const ERASE_SIZE: usize = <Part as NorFlash>::ERASE_SIZE;
+
+        fn erase(&mut self, from: u32, to: u32) -> Result<(), Self::Error> {
+            self.inner.erase(from, to)
+        }
+
+        fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Self::Error> {
+            self.inner.write(offset, bytes)
         }
     }
 
@@ -1155,6 +1372,101 @@ mod tests {
             let mut storage = new_storage_configured(flash, &clear_storage).await;
             assert_eq!(crate::state::ctrl_gui_swap_mask(), 0);
             assert!(matches!(storage.fetch(StorageKey::CtrlGuiSwapMask).await, Ok(None)));
+        });
+    }
+
+    #[test]
+    fn failed_ctrl_gui_swap_mask_read_recovers_before_whole_mask_write() {
+        use crate::core_traits::Runnable;
+
+        let _lock = CTRL_GUI_SWAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetCtrlGuiSwapMask;
+        crate::state::set_ctrl_gui_swap_mask(0);
+        reset_ctrl_gui_swap_persistence_for_test();
+        crate::test_support::clear_flash_channel();
+
+        block_on(async {
+            let part = Part::new();
+            let mut seed_map = MapStorage::<StorageKey, _, _>::new(
+                async_flash_wrapper(part.clone()),
+                MapConfig::new(STORAGE_RANGE),
+                Cache::new_uncached(),
+            );
+            let mut buffer = [0u8; BUFFER_SIZE];
+            seed_map
+                .store_item(
+                    &mut buffer,
+                    &StorageKey::StorageConfig,
+                    &StorageValue::StorageConfig(SCHEMA_HASH),
+                )
+                .await
+                .unwrap();
+            seed_map
+                .store_item(
+                    &mut buffer,
+                    &StorageKey::CtrlGuiSwapMask,
+                    &StorageValue::CtrlGuiSwapMask(0b0101),
+                )
+                .await
+                .unwrap();
+
+            // Measure the exact read count used by the initial `StorageConfig` check.
+            let probe_flash = FailableReadFlash::new(part.clone());
+            let mut probe_map = MapStorage::<StorageKey, _, _>::new(
+                async_flash_wrapper(probe_flash.clone()),
+                MapConfig::new(STORAGE_RANGE),
+                Cache::new(
+                    CalculatedPageStates::new(RuntimeStorageConfig::default().num_sectors as usize),
+                    ArrayPagePointers::<32>::new(),
+                    ArrayKeyPointers::<StorageKey, 32>::new(),
+                ),
+            );
+            assert!(matches!(
+                probe_map
+                    .fetch_item::<StorageValue>(&mut buffer, &StorageKey::StorageConfig)
+                    .await,
+                Ok(Some(StorageValue::StorageConfig(hash))) if hash == SCHEMA_HASH
+            ));
+            let schema_reads = probe_flash.reads();
+
+            // Fail the subsequent `CtrlGuiSwapMask` reads during `Storage::new`.
+            let failable = FailableReadFlash::new(part.clone());
+            failable.set_fail_after_reads(Some(schema_reads));
+            let flash = async_flash_wrapper(failable.clone());
+            let mut storage = Box::pin(Storage::new(flash, &RuntimeStorageConfig::default())).await;
+            assert_eq!(crate::state::ctrl_gui_swap_mask(), 0);
+            let writes_after_boot = part.writes();
+
+            let body = async {
+                // Route active endpoint to BLE profile 0 (bit 1 = 0b0010).
+                crate::test_support::reset_connection_status();
+                crate::state::set_usb_state(rmk_types::connection::UsbState::Disabled);
+                crate::state::set_preferred_connection(ConnectionType::Ble);
+                crate::state::select_ble_profile(0);
+
+                // While reads still fail, toggling BLE profile 0 updates RAM bit 1
+                // without overwriting `0b0101` in flash.
+                failable.set_fail_after_reads(Some(0));
+                crate::state::toggle_ctrl_gui_swap();
+                persist_ctrl_gui_swap(active_ctrl_gui_swap_bit()).await;
+                assert_eq!(crate::state::ctrl_gui_swap_mask(), 0b0010);
+                assert_eq!(part.writes(), writes_after_boot);
+
+                // Once flash reads recover, repeating SwapCtrlGuiOn on BLE profile 0
+                // recovers USB + BLE profile 1 (`0b0101`) and persists `0b0111`.
+                failable.set_fail_after_reads(None);
+                crate::state::set_ctrl_gui_swap(true);
+                persist_ctrl_gui_swap(active_ctrl_gui_swap_bit()).await;
+                assert_eq!(crate::state::ctrl_gui_swap_mask(), 0b0111);
+                assert!(matches!(
+                    read(StorageKey::CtrlGuiSwapMask).await,
+                    Ok(Some(StorageValue::CtrlGuiSwapMask(0b0111)))
+                ));
+            };
+            match select(storage.run(), body).await {
+                Either::First(never) => never,
+                Either::Second(()) => {}
+            }
         });
     }
 }

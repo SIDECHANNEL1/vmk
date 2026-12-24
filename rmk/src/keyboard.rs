@@ -1500,44 +1500,26 @@ impl<'a> Keyboard<'a> {
             }
             KeyboardAction::SwapCtrlGuiOn => {
                 if event.pressed {
-                    #[cfg(feature = "storage")]
-                    let prev = crate::state::ctrl_gui_swap_mask();
-                    crate::state::set_ctrl_gui_swap(true);
-                    #[cfg(feature = "storage")]
-                    {
-                        let next = crate::state::ctrl_gui_swap_mask();
-                        if next != prev {
-                            crate::storage::store_unchecked(crate::storage::StorageItem::CtrlGuiSwapMask(next)).await;
-                        }
-                    }
+                    apply_ctrl_gui_swap(|| {
+                        crate::state::set_ctrl_gui_swap(true);
+                    })
+                    .await;
                 }
             }
             KeyboardAction::SwapCtrlGuiOff => {
                 if event.pressed {
-                    #[cfg(feature = "storage")]
-                    let prev = crate::state::ctrl_gui_swap_mask();
-                    crate::state::set_ctrl_gui_swap(false);
-                    #[cfg(feature = "storage")]
-                    {
-                        let next = crate::state::ctrl_gui_swap_mask();
-                        if next != prev {
-                            crate::storage::store_unchecked(crate::storage::StorageItem::CtrlGuiSwapMask(next)).await;
-                        }
-                    }
+                    apply_ctrl_gui_swap(|| {
+                        crate::state::set_ctrl_gui_swap(false);
+                    })
+                    .await;
                 }
             }
             KeyboardAction::SwapCtrlGuiToggle => {
                 if event.pressed {
-                    #[cfg(feature = "storage")]
-                    let prev = crate::state::ctrl_gui_swap_mask();
-                    crate::state::toggle_ctrl_gui_swap();
-                    #[cfg(feature = "storage")]
-                    {
-                        let next = crate::state::ctrl_gui_swap_mask();
-                        if next != prev {
-                            crate::storage::store_unchecked(crate::storage::StorageItem::CtrlGuiSwapMask(next)).await;
-                        }
-                    }
+                    apply_ctrl_gui_swap(|| {
+                        crate::state::toggle_ctrl_gui_swap();
+                    })
+                    .await;
                 }
             }
             KeyboardAction::Bootloader => {
@@ -1926,6 +1908,14 @@ impl<'a> Keyboard<'a> {
         }
         keys
     }
+}
+
+async fn apply_ctrl_gui_swap(update: impl FnOnce()) {
+    #[cfg(feature = "storage")]
+    let touched = crate::storage::active_ctrl_gui_swap_bit();
+    update();
+    #[cfg(feature = "storage")]
+    crate::storage::persist_ctrl_gui_swap(touched).await;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2816,5 +2806,94 @@ mod test {
         };
 
         block_on(main);
+    }
+
+    #[cfg(feature = "storage")]
+    #[test]
+    fn failed_ctrl_gui_swap_writes_retry_when_repeated() {
+        use embassy_futures::select::{Either, select};
+        use rmk_types::connection::UsbState;
+
+        use crate::config::StorageConfig;
+        use crate::storage::{Storage, StorageKey, StorageValue, async_flash_wrapper, read};
+        use crate::test_support::{InMemoryFlash, clear_flash_channel, reset_connection_status};
+
+        struct ResetSwapState;
+
+        impl Drop for ResetSwapState {
+            fn drop(&mut self) {
+                crate::state::set_ctrl_gui_swap_mask(0);
+                crate::storage::reset_ctrl_gui_swap_persistence_for_test();
+            }
+        }
+
+        let _lock = crate::storage::CTRL_GUI_SWAP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetSwapState;
+        reset_connection_status();
+        crate::state::set_usb_state(UsbState::Configured);
+        crate::state::set_ctrl_gui_swap_mask(0);
+        crate::storage::reset_ctrl_gui_swap_persistence_for_test();
+        clear_flash_channel();
+
+        block_on(async {
+            let mut keyboard = create_test_keyboard();
+            keyboard.keymap.set_action_at(
+                KeyboardEventSource::Key(KeyPos { row: 0, col: 0 }),
+                0,
+                KeyAction::Single(Action::KeyboardControl(KeyboardAction::SwapCtrlGuiOn)),
+            );
+            keyboard.keymap.set_action_at(
+                KeyboardEventSource::Key(KeyPos { row: 0, col: 1 }),
+                0,
+                KeyAction::Single(Action::KeyboardControl(KeyboardAction::SwapCtrlGuiOff)),
+            );
+
+            let part = InMemoryFlash::<16_384, 4_096, 1>::new();
+            let flash = async_flash_wrapper(part.clone());
+            let mut storage = Box::pin(Storage::new(flash, &StorageConfig::default())).await;
+
+            let body = async {
+                // Fail the initial SwapCtrlGuiOn flash write: RAM updates, flash stays empty.
+                part.fail_writes(true);
+                keyboard.process_inner(KeyboardEvent::key(0, 0, true)).await;
+                keyboard.process_inner(KeyboardEvent::key(0, 0, false)).await;
+                assert!(crate::state::is_ctrl_gui_swapped());
+                assert!(matches!(read(StorageKey::CtrlGuiSwapMask).await, Ok(None)));
+
+                // Recover storage and repeat SwapCtrlGuiOn: even though RAM already has bit 0 set,
+                // persistence compares against the last stored mask and retries the write.
+                part.fail_writes(false);
+                keyboard.process_inner(KeyboardEvent::key(0, 0, true)).await;
+                keyboard.process_inner(KeyboardEvent::key(0, 0, false)).await;
+                assert!(matches!(
+                    read(StorageKey::CtrlGuiSwapMask).await,
+                    Ok(Some(StorageValue::CtrlGuiSwapMask(0b1)))
+                ));
+
+                // Same for SwapCtrlGuiOff: a failed clear retries when repeated after recovery.
+                part.fail_writes(true);
+                keyboard.process_inner(KeyboardEvent::key(0, 1, true)).await;
+                keyboard.process_inner(KeyboardEvent::key(0, 1, false)).await;
+                assert!(!crate::state::is_ctrl_gui_swapped());
+                assert!(matches!(
+                    read(StorageKey::CtrlGuiSwapMask).await,
+                    Ok(Some(StorageValue::CtrlGuiSwapMask(0b1)))
+                ));
+
+                part.fail_writes(false);
+                keyboard.process_inner(KeyboardEvent::key(0, 1, true)).await;
+                keyboard.process_inner(KeyboardEvent::key(0, 1, false)).await;
+                assert!(matches!(
+                    read(StorageKey::CtrlGuiSwapMask).await,
+                    Ok(Some(StorageValue::CtrlGuiSwapMask(0)))
+                ));
+            };
+            match select(storage.run(), body).await {
+                Either::First(never) => never,
+                Either::Second(()) => {}
+            }
+        });
     }
 }
