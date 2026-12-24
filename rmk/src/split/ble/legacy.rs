@@ -147,7 +147,10 @@ pub(crate) fn encode_legacy(message: &SplitMessage, buffer: &mut [u8]) -> Result
         },
         SplitMessage::Pointing(event) => LegacySplitMessage::Pointing(LegacyPointingEvent(event.axes)),
         SplitMessage::LedState(state) => LegacySplitMessage::LedState(*state),
-        SplitMessage::ConnectionStatus(status) => LegacySplitMessage::ConnectionState(status.decide_active().is_some()),
+        // Stock peripherals gate their key events on ConnectionState, while the
+        // current central publishes peripheral keys regardless of host
+        // connection, so always report a connected state to keep keys flowing.
+        SplitMessage::ConnectionStatus(_) => LegacySplitMessage::ConnectionState(true),
         SplitMessage::Address(address) => LegacySplitMessage::Address(*address),
         SplitMessage::ClearPeer => LegacySplitMessage::ClearPeer,
         SplitMessage::KeyboardIndicator(indicator) => LegacySplitMessage::KeyboardIndicator(*indicator),
@@ -217,9 +220,9 @@ mod tests {
     }
 
     #[test]
-    fn legacy_connection_state_maps_from_connection_status() {
+    fn legacy_connection_state_always_allows_peripheral_keys() {
         let inactive = ConnectionStatus::new();
-        assert_eq!(encode(&SplitMessage::ConnectionStatus(inactive)), Some(std::vec![3, 0]));
+        assert_eq!(encode(&SplitMessage::ConnectionStatus(inactive)), Some(std::vec![3, 1]));
 
         let usb = ConnectionStatus {
             usb: UsbState::Configured,

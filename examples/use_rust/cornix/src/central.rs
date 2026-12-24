@@ -188,6 +188,7 @@ async fn main(spawner: Spawner) {
 
     let mut keymap_data = KeymapData::new_with_encoder(keymap::get_default_keymap(), keymap::get_default_encoder_map());
     let mut behavior_config = BehaviorConfig::default();
+    behavior_config.tri_layer = Some([1, 2, 3]);
     let key_config = PositionalConfig::default();
     let (keymap, mut storage) = initialize_keymap_and_storage(
         &mut keymap_data,
