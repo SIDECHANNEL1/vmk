@@ -1,12 +1,17 @@
 use rmk::types::action::{Action, EncoderAction, KeyAction};
 use rmk::types::constants::NUM_BLE_PROFILES;
 use rmk::types::modifier::ModifierCombination;
-use rmk::{a, encoder, kbctrl, k, lt, mo, mt, shifted, to, user, wm};
+use rmk::{a, encoder, k, kbctrl, ltp, mo, mtp, shifted, to, user, wm};
 
 pub(crate) const ROW: usize = 4;
 pub(crate) const COL: usize = 14;
 pub(crate) const NUM_LAYER: usize = 5;
 pub(crate) const NUM_ENCODER: usize = 2;
+
+/// Morse profile index for thumb layer-tap keys (`PermissiveHold`, 200 ms, quick-tap 200 ms).
+pub(crate) const LT_PROFILE: u8 = 0;
+/// Morse profile index for mod-tap keys (`HoldOnOtherPress`, 200 ms, quick-tap 200 ms).
+pub(crate) const MT_PROFILE: u8 = 1;
 
 const BT_NEXT: KeyAction = KeyAction::Single(Action::User(NUM_BLE_PROFILES as u8));
 const BT_PREV: KeyAction = KeyAction::Single(Action::User(NUM_BLE_PROFILES as u8 + 1));
@@ -44,8 +49,8 @@ pub const fn get_default_keymap() -> [[[KeyAction; COL]; ROW]; NUM_LAYER] {
         [
             [k!(Tab),    k!(Q), k!(W), k!(E), k!(R), k!(T),     a!(No), k!(Minus),      k!(P),     k!(O),     k!(I),     k!(U),     k!(Y),     a!(No)],
             [k!(LShift), k!(A), k!(S), k!(D), k!(F), k!(G),     a!(No), k!(RShift),     k!(Semicolon), k!(L), k!(K),     k!(J),     k!(H),     k!(AudioMute)],
-            [mt!(Tab, ModifierCombination::LCTRL), k!(Z), k!(X), k!(C), k!(V), k!(B), k!(CapsLock), k!(RCtrl), k!(Slash), k!(Dot), k!(Comma), k!(M), k!(N), a!(No)],
-            [k!(LCtrl), k!(LAlt), k!(LGui), mt!(Language2, ModifierCombination::LALT), mt!(Escape, ModifierCombination::LGUI), lt!(1, Space), a!(No), k!(RCtrl), k!(RAlt), k!(RGui), mt!(Language1, ModifierCombination::RALT), mt!(Backspace, ModifierCombination::RGUI), lt!(2, Enter), a!(No)],
+            [mtp!(Tab, ModifierCombination::LCTRL, MT_PROFILE), k!(Z), k!(X), k!(C), k!(V), k!(B), k!(CapsLock), k!(RCtrl), k!(Slash), k!(Dot), k!(Comma), k!(M), k!(N), a!(No)],
+            [k!(LCtrl), k!(LAlt), k!(LGui), mtp!(Language2, ModifierCombination::LALT, MT_PROFILE), mtp!(Escape, ModifierCombination::LGUI, MT_PROFILE), ltp!(1, Space, LT_PROFILE), a!(No), k!(RCtrl), k!(RAlt), k!(RGui), mtp!(Language1, ModifierCombination::RALT, MT_PROFILE), mtp!(Backspace, ModifierCombination::RGUI, MT_PROFILE), ltp!(2, Enter, LT_PROFILE), a!(No)],
         ],
         // Layer 1: Num
         [
@@ -58,8 +63,8 @@ pub const fn get_default_keymap() -> [[[KeyAction; COL]; ROW]; NUM_LAYER] {
         [
             [k!(Tab),    shifted!(Kc1), shifted!(Kc2), shifted!(Kc3), shifted!(Kc4), shifted!(Kc5), a!(No), kbctrl!(Bootloader), shifted!(Kc0), shifted!(Kc9), k!(KpAsterisk), shifted!(Kc7), shifted!(Kc6), a!(No)],
             [shifted!(Kc9), shifted!(Kc1), shifted!(Kc4), shifted!(Quote), k!(Quote), shifted!(Grave), a!(No), shifted!(Kc0), k!(Backslash), k!(Right), k!(Up), k!(Down), k!(Left), a!(Transparent)],
-            [k!(LShift), a!(Transparent), a!(Transparent), a!(Transparent), shifted!(LeftBracket), k!(LeftBracket), a!(Transparent), kbctrl!(SwapCtrlGuiToggle), k!(Grave), k!(PageUp), k!(PageDown), shifted!(RightBracket), k!(RightBracket), a!(No)],
-            [a!(Transparent), a!(Transparent), a!(Transparent), k!(LGui), a!(Transparent), a!(Transparent), a!(No), a!(Transparent), a!(Transparent), a!(Transparent), kbctrl!(SwapCtrlGuiToggle), a!(Transparent), a!(Transparent), a!(No)],
+            [k!(LShift), a!(Transparent), a!(Transparent), a!(Transparent), shifted!(LeftBracket), k!(LeftBracket), a!(Transparent), a!(No), k!(Grave), k!(PageUp), k!(PageDown), shifted!(RightBracket), k!(RightBracket), a!(No)],
+            [a!(Transparent), a!(Transparent), a!(Transparent), k!(LGui), a!(Transparent), a!(Transparent), a!(No), a!(Transparent), a!(Transparent), a!(Transparent), a!(No), a!(Transparent), a!(Transparent), a!(No)],
         ],
         // Layer 3: ADJ
         [

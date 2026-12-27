@@ -25,7 +25,7 @@ use rmk::ble::{BleTransport, SDC_PACKET_SIZE, SDC_RX_BUFFERS, SDC_TX_BUFFERS};
 use rmk::config::{
     BehaviorConfig, BleBatteryConfig, DeviceConfig, LockConfig, PositionalConfig, RmkConfig, StorageConfig,
 };
-use rmk::debounce::default_debouncer::DefaultDebouncer;
+use rmk::debounce::asymmetric_debouncer::AsymmetricDebouncer;
 use rmk::host::HostService;
 use rmk::input_device::adc::{AnalogEventType, NrfAdc};
 use rmk::input_device::battery::BatteryProcessor;
@@ -34,6 +34,7 @@ use rmk::keyboard::Keyboard;
 use rmk::matrix::Matrix;
 use rmk::processor::builtin::wpm::WpmProcessor;
 use rmk::split::PeripheralMatrixConfig;
+use rmk::types::morse::{MorseMode, MorseProfile};
 use rmk::usb::UsbTransport;
 use rmk::watchdog::Nrf52Watchdog;
 use rmk::{KeymapData, initialize_keymap_and_storage, run_all};
@@ -189,6 +190,20 @@ async fn main(spawner: Spawner) {
     let mut keymap_data = KeymapData::new_with_encoder(keymap::get_default_keymap(), keymap::get_default_encoder_map());
     let mut behavior_config = BehaviorConfig::default();
     behavior_config.tri_layer = Some([1, 2, 3]);
+    // LT_PROFILE (0): capture subsequent keys while undecided (`PermissiveHold`), 200 ms term & quick-tap.
+    unwrap!(
+        behavior_config.morse.profiles.push(
+            MorseProfile::new(Some(false), Some(MorseMode::PermissiveHold), Some(200), Some(200))
+                .with_quick_tap_timeout_ms(Some(200)),
+        )
+    );
+    // MT_PROFILE (1): immediate hold on chord press (`HoldOnOtherPress`), 200 ms term & quick-tap.
+    unwrap!(
+        behavior_config.morse.profiles.push(
+            MorseProfile::new(Some(false), Some(MorseMode::HoldOnOtherPress), Some(200), Some(200))
+                .with_quick_tap_timeout_ms(Some(200)),
+        )
+    );
     let key_config = PositionalConfig::default();
     let (keymap, mut storage) = initialize_keymap_and_storage(
         &mut keymap_data,
@@ -199,7 +214,7 @@ async fn main(spawner: Spawner) {
     )
     .await;
 
-    let mut matrix = Matrix::<_, _, _, 4, 7, true>::new(row_pins, col_pins, DefaultDebouncer::new());
+    let mut matrix = Matrix::<_, _, _, 4, 7, true>::new(row_pins, col_pins, AsymmetricDebouncer::new());
     let mut keyboard = Keyboard::new(&keymap);
     let host_service = HostService::new(&keymap, &rmk_config);
 

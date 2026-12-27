@@ -14,7 +14,7 @@ Pure-Rust split BLE/USB firmware for the **Cornix LP** keyboard (two Ebyte E73-2
   - Rotary encoder (`id = 0`, EC11): `A = P1.04`, `B = P1.06` (internal pull-up, resolution `4` steps per detent; default `AudioVolUp` / `AudioVolDown`)
   - Battery sense: `P0.05` (`SAADC` `AIN3`, `2.0 MΩ` measured / `2.806 MΩ` total voltage divider = `2.0 MΩ + 806 kΩ`; no divider-enable pin and no charger-status pin)
   - Host protocol & runtime: USB HID + BLE HID (5 profiles, `user!(0..=4)` + `BT_CLR`) + **Rynk** (`GetLayout` baked from `keyboard.toml`, hardware unlock chord `(0,0) + (0,5)`) + `WpmProcessor` + hardware watchdog (`Nrf52Watchdog`)
-  - Storage & power: 32-sector Flash storage at `0xD4000..0xF4000` (128 KiB) and 10-minute System-ON idle sleep (`split_central_sleep_timeout_seconds = 600`)
+  - Storage & power: 32-sector Flash storage at `0xD4000..0xF4000` (128 KiB) and 60-minute System-ON idle sleep (`split_central_sleep_timeout_seconds = 3600`)
 - **Right half (`cornix_right`, peripheral):**
   - Matrix (`col2row`, 4x7, `col_offset = 7` -> global cols `7..=13`, physical left-to-right columns mapped to `12..=7`):
     - Row inputs (active-high, pull-down): `P1.09, P0.28, P0.03, P1.10`

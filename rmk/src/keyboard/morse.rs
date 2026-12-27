@@ -122,7 +122,7 @@ impl<'a> Keyboard<'a> {
                 debug!("Releasing morse key: {:?}", k);
                 match k.state {
                     KeyState::Pressed(pattern) => {
-                        let released_time = Instant::now(); // TODO? It would be better if the event would carry the real timestamp of the release event!
+                        let released_time = event_time;
 
                         let hold = released_time >= k.timeout_time;
 
@@ -221,7 +221,7 @@ impl<'a> Keyboard<'a> {
                     KeyState::Holding(pattern) => {
                         // The try_predict_final_action => None is already decided, when we entered in Holding mode
                         // So, just expect a possible longer morse pattern (or idle timeout), update the state
-                        let released_time = Instant::now(); // TODO? It would be better if the event would carry the real timestamp of the release event!
+                        let released_time = event_time;
                         k.state = KeyState::Released(pattern);
                         // Use current release time for `IdleAfterTap` state
                         k.press_time = released_time; // Use release time as the "press_time"
@@ -244,12 +244,11 @@ impl<'a> Keyboard<'a> {
                         // hold-after-tap (the tap-then-hold repeat). Without this a flow-tapped
                         // tap leaves no trace and the next press-and-hold resolves as a fresh hold.
                         if Self::action_from_pattern(self.keymap, key_action, TAP.followed_by_hold()) != Action::No {
-                            let now = Instant::now();
                             let timeout = Self::morse_timeout(self.keymap, key_action, false);
                             if let Some(k) = self.held_buffer.find_source_mut(event.source) {
                                 k.state = KeyState::EarlyFired(TAP);
-                                k.press_time = now;
-                                k.timeout_time = now + timeout;
+                                k.press_time = event_time;
+                                k.timeout_time = event_time + timeout;
                             }
                         } else {
                             let _ = self.held_buffer.remove_if(|k| k.event.source == event.source);
@@ -266,6 +265,7 @@ impl<'a> Keyboard<'a> {
 
         // Trigger all non morse keys in the buffer
         while let Some(key) = self.held_buffer.remove_if(|k| !k.action.is_morse()) {
+            self.flush_pending_tap_release().await;
             debug!("Trigger non-morse key: {:?}", key);
             let action = if key.event.source.is_physical() {
                 self.keymap.get_action_with_layer_cache(key.event)

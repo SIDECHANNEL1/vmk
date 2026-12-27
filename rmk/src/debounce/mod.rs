@@ -1,5 +1,6 @@
 use crate::matrix::KeyState;
 
+pub mod asymmetric_debouncer;
 pub mod default_debouncer;
 pub mod fast_debouncer;
 

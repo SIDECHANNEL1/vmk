@@ -146,8 +146,8 @@ const GATT_WRITE_BUFFER_SIZE: usize = {
 };
 /// Default SDC Link Layer TX/RX packet size, in bytes.
 pub const SDC_PACKET_SIZE: usize = 251;
-/// Default number of SDC TX packet buffers per connection.
-pub const SDC_TX_BUFFERS: u8 = 3;
+/// Default number of SDC TX packet buffers per connection (sized for multi-key split bursts).
+pub const SDC_TX_BUFFERS: u8 = 6;
 /// Default number of SDC RX packet buffers per connection.
 pub const SDC_RX_BUFFERS: u8 = 3;
 
