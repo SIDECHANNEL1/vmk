@@ -1,0 +1,160 @@
+#![cfg(not(feature = "_no_usb"))]
+
+use embassy_time::{Duration, Instant};
+use rmk_types::connection::UsbState;
+use rmk_types::keycode::HidKeyCode;
+use rmk_types::modifier::ModifierCombination;
+use rmk_types::morse::{MorseMode, MorseProfile};
+
+use super::test::{create_test_keyboard, create_test_keyboard_with_config};
+use crate::channel::USB_REPORT_CHANNEL;
+use crate::config::BehaviorConfig;
+use crate::event::{KeyPos, KeyboardEvent, KeyboardEventSource};
+use crate::hid::Report;
+use crate::k;
+use crate::test_support::test_block_on as block_on;
+
+#[test]
+fn tap_release_is_non_blocking_and_flushes_before_next_key() {
+    crate::test_support::reset_connection_status();
+    crate::state::set_ctrl_gui_swap_mask(0);
+    crate::state::set_usb_state(UsbState::Configured);
+    USB_REPORT_CHANNEL.clear();
+
+    block_on(async {
+        let mut behavior = BehaviorConfig::default();
+        let _ = behavior.morse.profiles.push(
+            MorseProfile::new(Some(false), Some(MorseMode::PermissiveHold), Some(200), Some(200))
+                .with_quick_tap_timeout_ms(Some(200)),
+        );
+        let mut keyboard = create_test_keyboard_with_config(behavior);
+        keyboard.keymap.set_action_at(
+            KeyboardEventSource::Key(KeyPos { row: 0, col: 1 }),
+            0,
+            crate::ltp!(1, Space, 0),
+        );
+        keyboard
+            .keymap
+            .set_action_at(KeyboardEventSource::Key(KeyPos { row: 1, col: 1 }), 0, k!(Q));
+
+        // Tap LT(1, Space, 0): press, advance 30 ms, release.
+        keyboard.process_inner(KeyboardEvent::key(0, 1, true)).await;
+        embassy_time::MockDriver::get().advance(Duration::from_millis(30));
+        let tap_resolved_at = Instant::now();
+        keyboard.process_inner(KeyboardEvent::key(0, 1, false)).await;
+
+        // Resolving the tap yields once inside `send_keyboard_report` (100 us in `test_block_on`),
+        // not for the removed 10 ms inline sleep.
+        assert!(Instant::now() - tap_resolved_at < Duration::from_millis(1));
+        assert!(keyboard.pending_tap_release.is_some());
+
+        let Report::KeyboardReport(space_down) = USB_REPORT_CHANNEL.try_receive().unwrap() else {
+            panic!("expected Space press report")
+        };
+        assert_eq!(space_down.keycodes[0], HidKeyCode::Space as u8);
+        assert!(USB_REPORT_CHANNEL.try_receive().is_err());
+
+        // Pressing Q 1 ms later flushes Space release first without waiting out 10 ms.
+        embassy_time::MockDriver::get().advance(Duration::from_millis(1));
+        keyboard.process_inner(KeyboardEvent::key(1, 1, true)).await;
+        assert!(Instant::now() - tap_resolved_at < Duration::from_millis(2));
+        assert!(keyboard.pending_tap_release.is_none());
+
+        let Report::KeyboardReport(space_up) = USB_REPORT_CHANNEL.try_receive().unwrap() else {
+            panic!("expected Space release report")
+        };
+        assert_eq!(space_up.keycodes, [0; 6]);
+
+        let Report::KeyboardReport(q_down) = USB_REPORT_CHANNEL.try_receive().unwrap() else {
+            panic!("expected Q press report")
+        };
+        assert_eq!(q_down.keycodes[0], HidKeyCode::Q as u8);
+
+        keyboard.process_inner(KeyboardEvent::key(1, 1, false)).await;
+        let Report::KeyboardReport(q_up) = USB_REPORT_CHANNEL.try_receive().unwrap() else {
+            panic!("expected Q release report")
+        };
+        assert_eq!(q_up.keycodes, [0; 6]);
+
+        // When idle, the scheduled deadline releases the tap after 10 ms via fire_expired.
+        embassy_time::MockDriver::get().advance(Duration::from_millis(250));
+        keyboard.process_inner(KeyboardEvent::key(0, 1, true)).await;
+        embassy_time::MockDriver::get().advance(Duration::from_millis(30));
+        keyboard.process_inner(KeyboardEvent::key(0, 1, false)).await;
+        let _ = USB_REPORT_CHANNEL.try_receive().unwrap();
+        embassy_time::MockDriver::get().advance(Duration::from_millis(10));
+        keyboard.fire_expired().await;
+        assert!(keyboard.pending_tap_release.is_none());
+        let Report::KeyboardReport(idle_up) = USB_REPORT_CHANNEL.try_receive().unwrap() else {
+            panic!("expected scheduled Space release report")
+        };
+        assert_eq!(idle_up.keycodes, [0; 6]);
+    });
+}
+
+#[test]
+fn key_with_modifier_roll_emits_intermediate_modifier_release_report() {
+    crate::test_support::reset_connection_status();
+    crate::state::set_ctrl_gui_swap_mask(0);
+    crate::state::set_usb_state(UsbState::Configured);
+    USB_REPORT_CHANNEL.clear();
+
+    block_on(async {
+        let mut keyboard = create_test_keyboard();
+        keyboard.keymap.set_action_at(
+            KeyboardEventSource::Key(KeyPos { row: 0, col: 0 }),
+            0,
+            crate::shifted!(Kc9),
+        );
+        keyboard
+            .keymap
+            .set_action_at(KeyboardEventSource::Key(KeyPos { row: 0, col: 1 }), 0, k!(Grave));
+        keyboard.keymap.set_action_at(
+            KeyboardEventSource::Key(KeyPos { row: 0, col: 2 }),
+            0,
+            crate::shifted!(Kc0),
+        );
+
+        // Hold SHIFTED(Kc9) -> ["LShift", "Kc9"].
+        keyboard.process_inner(KeyboardEvent::key(0, 0, true)).await;
+        let Report::KeyboardReport(r0) = USB_REPORT_CHANNEL.try_receive().unwrap() else {
+            panic!()
+        };
+        assert_eq!(r0.modifier, ModifierCombination::LSHIFT.into_bits());
+        assert_eq!(r0.keycodes[0], HidKeyCode::Kc9 as u8);
+
+        // Roll into unshifted Grave -> intermediate ["Kc9"] (mod 0) before ["Kc9", "Grave"].
+        keyboard.process_inner(KeyboardEvent::key(0, 1, true)).await;
+        let Report::KeyboardReport(r1) = USB_REPORT_CHANNEL.try_receive().unwrap() else {
+            panic!("expected intermediate modifier-cleared report")
+        };
+        assert_eq!(r1.modifier, 0);
+        assert_eq!(r1.keycodes[0], HidKeyCode::Kc9 as u8);
+        assert_eq!(r1.keycodes[1], 0);
+
+        let Report::KeyboardReport(r2) = USB_REPORT_CHANNEL.try_receive().unwrap() else {
+            panic!("expected new key press report")
+        };
+        assert_eq!(r2.modifier, 0);
+        assert_eq!(r2.keycodes[0], HidKeyCode::Kc9 as u8);
+        assert_eq!(r2.keycodes[1], HidKeyCode::Grave as u8);
+
+        keyboard.process_inner(KeyboardEvent::key(0, 1, false)).await;
+        keyboard.process_inner(KeyboardEvent::key(0, 0, false)).await;
+        USB_REPORT_CHANNEL.clear();
+
+        // Rolling between two SHIFTED keys keeps LShift without an intermediate drop.
+        keyboard.process_inner(KeyboardEvent::key(0, 0, true)).await;
+        keyboard.process_inner(KeyboardEvent::key(0, 2, true)).await;
+        let Report::KeyboardReport(s0) = USB_REPORT_CHANNEL.try_receive().unwrap() else {
+            panic!()
+        };
+        let Report::KeyboardReport(s1) = USB_REPORT_CHANNEL.try_receive().unwrap() else {
+            panic!()
+        };
+        assert_eq!(s0.modifier, ModifierCombination::LSHIFT.into_bits());
+        assert_eq!(s1.modifier, ModifierCombination::LSHIFT.into_bits());
+        assert_eq!(&s1.keycodes[..2], &[HidKeyCode::Kc9 as u8, HidKeyCode::Kc0 as u8]);
+        assert!(USB_REPORT_CHANNEL.try_receive().is_err());
+    });
+}

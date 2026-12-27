@@ -84,6 +84,7 @@ steps = [
 ]
 expect = [
   ["LShift", "Dot"],
+  ["Dot"],
   ["Dot", "RightBracket"],
   ["RightBracket"],
   ["LShift", "RightBracket"],
@@ -119,7 +120,7 @@ steps = [
   { release = [1, 0] },
   { release = [0, 3] },
 ]
-expect = [["LShift", "Dot"], ["Dot", "RightBracket"], ["Dot"], []]
+expect = [["LShift", "Dot"], ["Dot"], ["Dot", "RightBracket"], ["Dot"], []]
 
 # Two keys sharing a modifier are two holders of it, like two keys sharing a
 # keycode above.

@@ -214,6 +214,10 @@ pub struct Keyboard<'a> {
     /// When the next macro op may run.
     macro_due: Instant,
 
+    /// Pending synthetic tap release `(deadline, action, release_event)` so
+    /// `process_key_action_tap` never blocks the keyboard loop inline.
+    pending_tap_release: Option<(Instant, Action, KeyboardEvent)>,
+
     /// The real state before fork activations is stored here
     fork_states: [Option<ActiveFork>; MAX_FORKS], // chosen replacement key of the currently triggered forks and the related modifier suppression
     fork_keep_mask: ModifierCombination, // aggregate here the explicit modifiers pressed since the last fork activations
@@ -253,6 +257,7 @@ impl<'a> Keyboard<'a> {
             user_hold: None,
             caps_word: CapsWordState::default(),
             macro_due: Instant::from_ticks(0),
+            pending_tap_release: None,
             fork_states: [None; MAX_FORKS],
             fork_keep_mask: ModifierCombination::default(),
             held_buffer: HeldBuffer::new(),
@@ -304,6 +309,7 @@ impl<'a> Keyboard<'a> {
             [self.osm_deadline, self.osl_deadline].into_iter().flatten().min()
         };
         [
+            self.pending_tap_release.map(|(at, _, _)| at),
             one_shot,
             #[cfg(feature = "_ble")]
             self.user_hold.map(|(at, _)| at),
@@ -319,6 +325,7 @@ impl<'a> Keyboard<'a> {
     /// Handle every deadline that is due. Each step checks its own deadline, so
     /// calling this too early does nothing.
     async fn fire_expired(&mut self) {
+        self.fire_pending_tap_release().await;
         match self.next_buffered_key() {
             // `next_deadline` hides the one-shot while a key is buffered, so at most
             // one of these two can be due.
@@ -370,6 +377,10 @@ impl<'a> Keyboard<'a> {
 
     /// Process an input source's press or release.
     pub async fn process_inner(&mut self, event: KeyboardEvent) {
+        // Capture the event time once per event before flushing any prior tap release.
+        let event_time = Instant::now();
+        self.flush_pending_tap_release().await;
+
         // A User-key hold gesture needs 5s without any key event, so cancel it here.
         #[cfg(feature = "_ble")]
         {
@@ -386,16 +397,13 @@ impl<'a> Keyboard<'a> {
         // Report activity for sleep management
         report_activity();
         #[cfg(feature = "_ble")]
-        LAST_KEY_TIMESTAMP.sender().send(Instant::now().as_secs() as u32);
+        LAST_KEY_TIMESTAMP.sender().send(event_time.as_secs() as u32);
 
         if let KeyboardEventSource::KeyCode(keycode) = event.source {
             self.process_key_action_normal(Action::Key(KeyCode::Hid(keycode)), event)
                 .await;
             return;
         }
-
-        // Capture the event time once per event and thread it through.
-        let event_time = Instant::now();
 
         // Process key
         let key_action = &self.keymap.get_action_with_layer_cache(event);
@@ -833,6 +841,8 @@ impl<'a> Keyboard<'a> {
         event: KeyboardEvent,
         event_time: Instant,
     ) {
+        self.flush_pending_tap_release().await;
+
         // Start forks
         let (key_action, dropped_modifiers) = self.try_start_forks(original_key_action, event);
 
@@ -1222,7 +1232,24 @@ impl<'a> Keyboard<'a> {
         });
     }
 
+    async fn flush_pending_tap_release(&mut self) {
+        if let Some((_, action, release_event)) = self.pending_tap_release.take() {
+            self.execute_key_action_normal(action, release_event).await;
+        }
+    }
+
+    async fn fire_pending_tap_release(&mut self) {
+        if self.pending_tap_release.is_some_and(|(at, _, _)| at <= Instant::now()) {
+            self.flush_pending_tap_release().await;
+        }
+    }
+
     async fn process_key_action_normal(&mut self, action: Action, event: KeyboardEvent) {
+        self.flush_pending_tap_release().await;
+        self.execute_key_action_normal(action, event).await;
+    }
+
+    async fn execute_key_action_normal(&mut self, action: Action, event: KeyboardEvent) {
         publish_event_async(ActionEvent {
             action,
             keyboard_event: event,
@@ -1290,7 +1317,7 @@ impl<'a> Keyboard<'a> {
             }
             Action::Modifier(modifiers) => {
                 if event.pressed {
-                    self.register_key(HidKeyCode::No, modifiers, event);
+                    self.register_key(HidKeyCode::No, modifiers, event).await;
                 } else {
                     self.unregister_key(HidKeyCode::No, modifiers, event);
                 }
@@ -1306,7 +1333,7 @@ impl<'a> Keyboard<'a> {
             Action::KeyWithModifier(key_code, modifiers) => self.process_action_key(key_code, modifiers, event).await,
             Action::LayerOnWithModifier(layer_num, modifiers) => {
                 if event.pressed {
-                    self.register_key(HidKeyCode::No, modifiers, event);
+                    self.register_key(HidKeyCode::No, modifiers, event).await;
                 } else {
                     self.unregister_key(HidKeyCode::No, modifiers, event);
                 }
@@ -1344,18 +1371,20 @@ impl<'a> Keyboard<'a> {
         }
     }
 
-    /// Tap action, send a key when the key is pressed, then release the key.
+    /// Tap action: send the press report immediately and schedule the release
+    /// without blocking the keyboard event loop. Any subsequent key action or
+    /// incoming event flushes the pending release before running.
     async fn process_key_action_tap(&mut self, action: Action, mut event: KeyboardEvent) {
         debug!("TAP action: {:?}, {:?}", action, event);
 
         if event.pressed {
             self.process_key_action_normal(action, event).await;
-
-            // Wait 10ms, then send release
-            Timer::after_millis(10).await;
-
             event.pressed = false;
-            self.process_key_action_normal(action, event).await;
+            if action == Action::No {
+                self.execute_key_action_normal(action, event).await;
+            } else {
+                self.pending_tap_release = Some((Instant::now() + Duration::from_millis(10), action, event));
+            }
         }
     }
 
@@ -1454,7 +1483,7 @@ impl<'a> Keyboard<'a> {
         }
 
         if event.pressed {
-            self.register_key(key, mods, event);
+            self.register_key(key, mods, event).await;
         } else {
             self.unregister_key(key, mods, event);
         }
@@ -1583,7 +1612,7 @@ impl<'a> Keyboard<'a> {
         let is_basic_keyboard_key = key.is_keyboard_key();
         let hold_mods = !is_basic_keyboard_key && mods.into_bits() != 0;
         if hold_mods && event.pressed {
-            self.register_key(HidKeyCode::No, mods, event);
+            self.register_key(HidKeyCode::No, mods, event).await;
             self.send_keyboard_report_with_resolved_modifiers(true).await;
         }
         if let Some(consumer) = key.process_as_consumer() {
@@ -1764,16 +1793,22 @@ impl<'a> Keyboard<'a> {
             ..press
         };
         match op {
-            // Held for the same 10ms as a tap-hold's tap.
-            MacroOp::Tap(action) => self.process_key_action_tap(action, press).await,
+            // Held for the same 10ms as a tap-hold's tap unless an intervening event flushes it early.
+            MacroOp::Tap(action) => {
+                self.process_key_action_tap(action, press).await;
+                if let Some((deadline, _, _)) = self.pending_tap_release {
+                    self.macro_due = deadline;
+                }
+            }
             MacroOp::Press(action) => self.process_key_action_normal(action, press).await,
             MacroOp::Release(action) => self.process_key_action_normal(action, release).await,
             // Two reports whose modifiers are the character's own shift and nothing
             // else, so held modifiers never change what a text macro types.
             MacroOp::Char(c) => {
+                self.flush_pending_tap_release().await;
                 let (key, shift) = from_ascii(c);
                 let modifiers = ModifierCombination::new().with_left_shift(shift);
-                self.register_key(key, ModifierCombination::new(), press);
+                self.register_key(key, ModifierCombination::new(), press).await;
                 self.send_keyboard_report(modifiers).await;
                 Timer::after_millis(10).await;
                 self.unregister_key(key, ModifierCombination::new(), release);
@@ -1851,7 +1886,7 @@ impl<'a> Keyboard<'a> {
     }
 
     /// Register a pressed key.
-    fn register_key(&mut self, key: HidKeyCode, mods: ModifierCombination, event: KeyboardEvent) {
+    async fn register_key(&mut self, key: HidKeyCode, mods: ModifierCombination, event: KeyboardEvent) {
         if key == HidKeyCode::No && mods.into_bits() == 0 {
             return;
         }
@@ -1865,8 +1900,19 @@ impl<'a> Keyboard<'a> {
             warn!("Keyboard report full, dropped {:?}", key.keycode);
         } else {
             // `KeyWithModifier` modifiers apply only until the next press.
+            let mut cleared = ModifierCombination::new();
             for k in self.registered.iter_mut().filter(|k| k.keycode != HidKeyCode::No) {
+                cleared |= k.mods;
                 k.mods = ModifierCombination::new();
+            }
+            let retained_modifiers = self.resolve_modifiers(false);
+            let upcoming_modifiers = self.resolve_modifiers(true) | key.mods;
+            let dropped = cleared & !upcoming_modifiers;
+            if dropped.into_bits() != 0 {
+                // Send the modifier release in its own report before pushing the incoming key
+                // so macOS does not apply the new keycode under the outgoing modifier.
+                self.send_keyboard_report(retained_modifiers | (cleared & upcoming_modifiers))
+                    .await;
             }
             let _ = self.registered.push(key);
             if key.keycode == HidKeyCode::No {
@@ -2022,7 +2068,7 @@ mod test {
         ]
     }
 
-    fn create_test_keyboard_with_config(mut config: BehaviorConfig) -> Keyboard<'static> {
+    pub(super) fn create_test_keyboard_with_config(mut config: BehaviorConfig) -> Keyboard<'static> {
         // `get_keymap`'s tap-hold at (row 2, col 1) references profile index 0.
         // Populate it unless the caller supplied its own table.
         if config.morse.profiles.is_empty() {
@@ -2044,7 +2090,7 @@ mod test {
         Keyboard::new(keymap_ref)
     }
 
-    fn create_test_keyboard() -> Keyboard<'static> {
+    pub(super) fn create_test_keyboard() -> Keyboard<'static> {
         create_test_keyboard_with_config(BehaviorConfig::default())
     }
 
@@ -2344,11 +2390,13 @@ mod test {
     fn test_register_key() {
         let main = async {
             let mut keyboard = create_test_keyboard();
-            keyboard.register_key(
-                HidKeyCode::A,
-                ModifierCombination::new(),
-                KeyboardEvent::key(2, 1, true),
-            );
+            keyboard
+                .register_key(
+                    HidKeyCode::A,
+                    ModifierCombination::new(),
+                    KeyboardEvent::key(2, 1, true),
+                )
+                .await;
             assert_eq!(keyboard.held_keycodes()[0], HidKeyCode::A);
         };
         block_on(main);
@@ -2376,11 +2424,13 @@ mod test {
             let mut keyboard = create_test_keyboard();
 
             // Press Shift key
-            keyboard.register_key(
-                HidKeyCode::LShift,
-                ModifierCombination::new(),
-                KeyboardEvent::key(3, 0, true),
-            );
+            keyboard
+                .register_key(
+                    HidKeyCode::LShift,
+                    ModifierCombination::new(),
+                    KeyboardEvent::key(3, 0, true),
+                )
+                .await;
             assert_eq!(
                 keyboard.held_modifiers(),
                 ModifierCombination::new().with_left_shift(true)
@@ -2897,3 +2947,6 @@ mod test {
         });
     }
 }
+
+#[cfg(test)]
+mod tap_release_tests;

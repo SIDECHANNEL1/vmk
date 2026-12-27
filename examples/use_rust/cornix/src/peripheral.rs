@@ -20,7 +20,7 @@ use nrf_sdc::{self as sdc, mpsl};
 use panic_probe as _;
 use rmk::ble::{SDC_PACKET_SIZE, SDC_RX_BUFFERS, SDC_TX_BUFFERS};
 use rmk::config::StorageConfig;
-use rmk::debounce::default_debouncer::DefaultDebouncer;
+use rmk::debounce::asymmetric_debouncer::AsymmetricDebouncer;
 use rmk::futures::future::join;
 use rmk::input_device::adc::{AnalogEventType, NrfAdc};
 use rmk::input_device::battery::BatteryProcessor;
@@ -147,7 +147,7 @@ async fn main(spawner: Spawner) {
     let flash = Flash::take(mpsl, p.NVMC);
     let mut storage = new_storage_without_keymap(flash, storage_config).await;
 
-    let mut matrix = Matrix::<_, _, _, 4, 7, true>::new(row_pins, col_pins, DefaultDebouncer::new());
+    let mut matrix = Matrix::<_, _, _, 4, 7, true>::new(row_pins, col_pins, AsymmetricDebouncer::new());
     let mut adc_device = NrfAdc::new(saadc, [AnalogEventType::Battery], [0], Duration::from_secs(12), None);
     let mut battery_processor = const { BatteryProcessor::new(2000000, 2806000) };
     let mut watchdog_runner = Nrf52Watchdog::default_runner(p.WDT);
