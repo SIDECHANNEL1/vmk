@@ -41,14 +41,52 @@ pub(crate) fn mark_peers_cleared() {
 fn take_peer_cleared(id: usize) -> bool {
     PEER_CLEARED.lock(|cleared| {
         let mut flags = cleared.get();
-        let Some(slot) = flags.get_mut(id) else {
-            return false;
-        };
-        let was_cleared = *slot;
-        *slot = false;
-        cleared.set(flags);
+        let mut was_cleared = false;
+        if let Some(slot) = flags.get_mut(id) {
+            was_cleared = *slot;
+            *slot = false;
+            cleared.set(flags);
+        }
         was_cleared
     })
+}
+
+type ClearPeerSub = <ClearPeerEvent as SubscribableEvent>::Subscriber;
+
+async fn wait_clear_peer(sub: &mut Option<ClearPeerSub>) {
+    if let Some(sub) = sub.as_mut() {
+        sub.next_event().await;
+    } else {
+        core::future::pending::<()>().await;
+    }
+}
+
+fn poll_pending_clear_peer(sub: &mut Option<ClearPeerSub>) -> bool {
+    let mut seen = false;
+    if let Some(sub) = sub.as_mut() {
+        while sub.try_next_message_pure().is_some() {
+            seen = true;
+        }
+    }
+    seen
+}
+
+fn reconcile_clear_peer<const N: usize>(
+    peripheral_slots: &mut [SlotState; N],
+    pending_clear: &mut [bool; N],
+    defer_verified: &mut bool,
+) -> heapless::Vec<u8, N> {
+    let mut cleared_ids = heapless::Vec::new();
+    let pairs = peripheral_slots.iter_mut().zip(pending_clear);
+    for (id, (slot, cleared)) in pairs.enumerate() {
+        if !matches!(slot, SlotState::Connected { .. }) && *cleared {
+            *cleared = false;
+            *defer_verified = false;
+            *slot = SlotState::NoAddr;
+            let _ = cleared_ids.push(id as u8);
+        }
+    }
+    cleared_ids
 }
 
 struct WatchedPendingGuard;
@@ -300,6 +338,14 @@ pub(crate) async fn scan_and_connect_peripherals<'a, C: Controller + CentralCmds
     conns: &[Channel<NoopRawMutex, PeripheralLink<'a>, 1>; crate::NUM_SPLIT_PERIPHERALS],
     ended: &Channel<NoopRawMutex, (usize, SessionEnd), { crate::NUM_SPLIT_PERIPHERALS }>,
 ) {
+    // Keep one ClearPeer subscriber armed across every scan/connect/sleep phase whenever
+    // a slot is available, so ClearPeerEvent is never dropped on an unsubscribed channel.
+    let mut clear_peer_sub = if crate::CLEAR_PEER_EVENT_SUB_SIZE > 0 {
+        Some(ClearPeerEvent::subscriber())
+    } else {
+        None
+    };
+
     // Load each peripheral's stored address and previously verified format first.
     let mut peripheral_slots: [SlotState; crate::NUM_SPLIT_PERIPHERALS] = core::array::from_fn(|_| SlotState::NoAddr);
     for (id, slot) in peripheral_slots.iter_mut().enumerate() {
@@ -321,15 +367,34 @@ pub(crate) async fn scan_and_connect_peripherals<'a, C: Controller + CentralCmds
             let was_connected = matches!(peripheral_slots[id], SlotState::Connected { .. });
             let cleared = take_peer_cleared(id);
             peripheral_slots[id] = on_session_ended(peripheral_slots[id], end, cleared);
-            if was_connected && !cleared && end == SessionEnd::Disconnected {
+            if cleared {
+                defer_verified = false;
+                let item = StorageItem::PeerAddress(PeerAddress::new(id as u8, false, [0; 6]));
+                store_unchecked(item).await;
+            } else if was_connected && end == SessionEnd::Disconnected {
                 defer_verified = false;
             }
         }
-        for (id, slot) in peripheral_slots.iter_mut().enumerate() {
-            if take_peer_cleared(id) && !matches!(slot, SlotState::NoAddr) {
-                *slot = SlotState::NoAddr;
-                store_unchecked(StorageItem::PeerAddress(PeerAddress::new(id as u8, false, [0; 6]))).await;
-            }
+        let connected_count = peripheral_slots
+            .iter()
+            .filter(|s| matches!(s, SlotState::Connected { .. }))
+            .count();
+        if clear_peer_sub.is_none() && connected_count < crate::CLEAR_PEER_EVENT_SUB_SIZE {
+            clear_peer_sub = Some(ClearPeerEvent::subscriber());
+        }
+        if poll_pending_clear_peer(&mut clear_peer_sub) {
+            mark_peers_cleared();
+        }
+        let cleared_ids = PEER_CLEARED.lock(|cleared| {
+            let mut flags = cleared.get();
+            let slots = &mut peripheral_slots;
+            let ids = reconcile_clear_peer(slots, &mut flags, &mut defer_verified);
+            cleared.set(flags);
+            ids
+        });
+        for id in cleared_ids {
+            let item = StorageItem::PeerAddress(PeerAddress::new(id, false, [0; 6]));
+            store_unchecked(item).await;
         }
 
         // Put every verified pending address in one accept list: the controller connects
@@ -366,21 +431,9 @@ pub(crate) async fn scan_and_connect_peripherals<'a, C: Controller + CentralCmds
                 },
             };
             info!("Start connecting, {} peripheral(s) pending", verified_pending.len());
-            let clear_peer_wait = async {
-                if crate::CLEAR_PEER_EVENT_SUB_SIZE > 0
-                    && peripheral_slots
-                        .iter()
-                        .all(|s| !matches!(s, SlotState::Connected { .. }))
-                {
-                    let mut sub = ClearPeerEvent::subscriber();
-                    sub.next_event().await;
-                } else {
-                    core::future::pending::<()>().await;
-                }
-            };
             let connected = match select(
                 with_timeout(Duration::from_secs(15), connect(&mut central, &config)),
-                clear_peer_wait,
+                wait_clear_peer(&mut clear_peer_sub),
             )
             .await
             {
@@ -391,6 +444,16 @@ pub(crate) async fn scan_and_connect_peripherals<'a, C: Controller + CentralCmds
                     {
                         info!("Connected to peripheral {}", id);
                         peripheral_slots[id] = SlotState::Connected { addr, format };
+                        let active_managers = peripheral_slots
+                            .iter()
+                            .filter(|s| matches!(s, SlotState::Connected { .. }))
+                            .count();
+                        if active_managers >= crate::CLEAR_PEER_EVENT_SUB_SIZE {
+                            if poll_pending_clear_peer(&mut clear_peer_sub) {
+                                mark_peers_cleared();
+                            }
+                            clear_peer_sub = None;
+                        }
                         conns[id].send((conn, format)).await;
                     } else {
                         warn!("Connected peer {:?} matches no pending slot", peer.addr);
@@ -421,7 +484,7 @@ pub(crate) async fn scan_and_connect_peripherals<'a, C: Controller + CentralCmds
                 defer_verified = false;
             } else {
                 defer_verified = true;
-                wait_until_wakeup(ended).await;
+                wait_until_wakeup(ended, &mut clear_peer_sub).await;
             }
         } else if action == CentralAction::VerifyFormats {
             defer_verified = false;
@@ -440,14 +503,18 @@ pub(crate) async fn scan_and_connect_peripherals<'a, C: Controller + CentralCmds
             // undirected advertising carrying decodable format data.
             let event = with_timeout(
                 Duration::from_secs(30),
-                select(PENDING_ADV_SEEN.wait(), ended.ready_to_receive()),
+                select3(
+                    PENDING_ADV_SEEN.wait(),
+                    ended.ready_to_receive(),
+                    wait_clear_peer(&mut clear_peer_sub),
+                ),
             )
             .await;
             session.stop().await;
             drop(_watch_guard);
 
             match event {
-                Ok(Either::First((seen_addr, advertised_id, observed_format))) => {
+                Ok(Either3::First((seen_addr, advertised_id, observed_format))) => {
                     for update in reconcile_verified_peripheral(
                         &mut peripheral_slots,
                         seen_addr,
@@ -457,7 +524,11 @@ pub(crate) async fn scan_and_connect_peripherals<'a, C: Controller + CentralCmds
                         store_unchecked(StorageItem::PeerAddress(update)).await;
                     }
                 }
-                Ok(Either::Second(())) => {}
+                Ok(Either3::Second(())) => {}
+                Ok(Either3::Third(())) => {
+                    info!("ClearPeer requested during format verification, clearing peripheral addresses");
+                    mark_peers_cleared();
+                }
                 Err(_) => {
                     if crate::state::current_sleep_state() {
                         warn!(
@@ -473,16 +544,20 @@ pub(crate) async fn scan_and_connect_peripherals<'a, C: Controller + CentralCmds
                             peripheral_slots[id] = SlotState::NoAddr;
                         }
                     }
-                    wait_until_wakeup(ended).await;
+                    wait_until_wakeup(ended, &mut clear_peer_sub).await;
                 }
             }
         } else if action == CentralAction::WaitSessionEnd {
-            // All peripherals are connected: wait until a session ends.
-            ended.ready_to_receive().await;
+            // All peripherals are connected: wait until a session ends or ClearPeer fires.
+            let clear_wait = wait_clear_peer(&mut clear_peer_sub);
+            let event = select(ended.ready_to_receive(), clear_wait).await;
+            if matches!(event, Either::Second(())) {
+                mark_peers_cleared();
+            }
         } else if action == CentralAction::WaitWakeup {
             // There's empty peripheral slot, and the central is sleeping,
             // don't scanning, just wait.
-            wait_until_wakeup(ended).await;
+            wait_until_wakeup(ended, &mut clear_peer_sub).await;
         } else {
             defer_verified = false;
             // Place the `NoAddr` peripherals by scanning for them.
@@ -491,14 +566,18 @@ pub(crate) async fn scan_and_connect_peripherals<'a, C: Controller + CentralCmds
             let session = start_scan(stack, SPLIT_CENTRAL_SCAN_WINDOW, &[]).await;
             let event = with_timeout(
                 Duration::from_secs(30),
-                select(PERIPHERAL_FOUND.wait(), ended.ready_to_receive()),
+                select3(
+                    PERIPHERAL_FOUND.wait(),
+                    ended.ready_to_receive(),
+                    wait_clear_peer(&mut clear_peer_sub),
+                ),
             )
             .await;
             // Wait until the controller has confirmed the stop: it refuses an
             // initiator until then.
             session.stop().await;
             info!("Stop scanning");
-            if let Ok(Either::First((id, addr, format))) = event {
+            if let Ok(Either3::First((id, addr, format))) = event {
                 // The id comes off the air — bounds-check it. Keep the first
                 // address seen for a slot; an occupied slot is cleared only
                 // when connecting to it times out.
@@ -518,18 +597,27 @@ pub(crate) async fn scan_and_connect_peripherals<'a, C: Controller + CentralCmds
                     }
                     _ => {}
                 }
+            } else if let Ok(Either3::Third(())) = event {
+                info!("ClearPeer requested during discovery, clearing peripheral addresses");
+                mark_peers_cleared();
             }
         }
     }
 }
 
-async fn wait_until_wakeup(ended: &Channel<NoopRawMutex, (usize, SessionEnd), { crate::NUM_SPLIT_PERIPHERALS }>) {
+async fn wait_until_wakeup(
+    ended: &Channel<NoopRawMutex, (usize, SessionEnd), { crate::NUM_SPLIT_PERIPHERALS }>,
+    clear_peer_sub: &mut Option<ClearPeerSub>,
+) {
     while crate::state::current_sleep_state() {
-        if with_timeout(Duration::from_secs(1), ended.ready_to_receive())
-            .await
-            .is_ok()
-        {
-            return;
+        let wake = select(ended.ready_to_receive(), wait_clear_peer(clear_peer_sub));
+        match with_timeout(Duration::from_secs(1), wake).await {
+            Ok(Either::First(())) => return,
+            Ok(Either::Second(())) => {
+                mark_peers_cleared();
+                return;
+            }
+            Err(_) => {}
         }
     }
 }
@@ -928,6 +1016,12 @@ async fn discover_and_run_manager<'c, C: Controller + ControllerCmdAsync<LeSetPh
         session_end,
         legacy: format == AdvFormat::Legacy,
     };
+    if PEER_CLEARED.lock(|cleared| cleared.get()[id]) {
+        let mut driver = split_ble_driver;
+        let _ = driver.write(&SplitMessage::ClearPeer).await;
+        session_end.set(SessionEnd::Disconnected);
+        return Ok(());
+    }
     #[cfg(not(feature = "custom_message"))]
     {
         session_end.set(SessionEnd::Disconnected);
@@ -1171,8 +1265,9 @@ mod scan_tests {
 
     use super::{
         AdvFormat, CentralAction, PENDING_ADV_SEEN, PERIPHERAL_FOUND, PeerAddress, SCAN_TEST_LOCK, ScanHandler,
-        SessionEnd, SlotState, SplitDriverError, SplitMessage, decode_central_notification, next_central_action,
-        on_session_ended, reconcile_verified_peripheral, set_watched_pending, slot_state_from_peer,
+        SessionEnd, SlotState, SplitDriverError, SplitMessage, decode_central_notification, mark_peers_cleared,
+        next_central_action, on_session_ended, poll_pending_clear_peer, reconcile_clear_peer,
+        reconcile_verified_peripheral, set_watched_pending, slot_state_from_peer, take_peer_cleared, wait_clear_peer,
     };
 
     #[test]
@@ -1504,5 +1599,100 @@ mod scan_tests {
             next_central_action(&mixed_unverified, false, true),
             CentralAction::VerifyFormats
         );
+    }
+
+    #[test]
+    fn clear_peer_is_captured_during_discovery_and_clears_verified_slot() {
+        use embassy_futures::join::join;
+        use embassy_futures::select::{Either3, select3};
+        use embassy_sync::blocking_mutex::raw::NoopRawMutex;
+        use embassy_sync::channel::Channel;
+        use embassy_time::{Duration, Timer, with_timeout};
+
+        use crate::event::{ClearPeerEvent, SubscribableEvent, publish_event};
+        use crate::test_support::test_block_on;
+
+        let _lock = SCAN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let addr_a = [1, 2, 3, 4, 5, 0xC6];
+        let addr_b = [9, 8, 7, 6, 5, 0xC4];
+        let format = AdvFormat::Current;
+        let verified_a = SlotState::Disconnected {
+            addr: addr_a,
+            format,
+            format_verified: true,
+        };
+        let verified_b = SlotState::Disconnected {
+            addr: addr_b,
+            format: AdvFormat::Legacy,
+            format_verified: true,
+        };
+
+        test_block_on(async {
+            let ended: Channel<NoopRawMutex, (usize, SessionEnd), 2> = Channel::new();
+            let mut clear_peer_sub = if crate::CLEAR_PEER_EVENT_SUB_SIZE > 0 {
+                Some(ClearPeerEvent::subscriber())
+            } else {
+                None
+            };
+            let _ = poll_pending_clear_peer(&mut clear_peer_sub);
+            let _ = take_peer_cleared(0);
+
+            // Slot 0 is verified (offline) and Slot 1 is NoAddr on a deferred discovery turn.
+            let mut slots = [verified_a, SlotState::NoAddr];
+            let mut defer_verified = true;
+            assert_eq!(
+                next_central_action(&slots, false, defer_verified),
+                CentralAction::DiscoverNew
+            );
+
+            PERIPHERAL_FOUND.reset();
+            let discovery_wait = with_timeout(
+                Duration::from_secs(30),
+                select3(
+                    PERIPHERAL_FOUND.wait(),
+                    ended.ready_to_receive(),
+                    wait_clear_peer(&mut clear_peer_sub),
+                ),
+            );
+            let trigger_clear = async {
+                Timer::after_millis(50).await;
+                publish_event(ClearPeerEvent);
+            };
+            let (event, ()) = join(discovery_wait, trigger_clear).await;
+            assert!(matches!(event, Ok(Either3::Third(()))));
+            mark_peers_cleared();
+            assert!(take_peer_cleared(0));
+
+            let mut flags = [true, true];
+            let cleared = reconcile_clear_peer(&mut slots, &mut flags, &mut defer_verified);
+            assert_eq!(cleared.as_slice(), &[0, 1]);
+            assert_eq!(slots, [SlotState::NoAddr, SlotState::NoAddr]);
+            assert_eq!(flags, [false, false]);
+            assert!(!defer_verified);
+            assert_eq!(
+                next_central_action(&slots, false, defer_verified),
+                CentralAction::DiscoverNew
+            );
+
+            // Connected slots stay Connected until their session ends, then transition to NoAddr.
+            let connected_a = SlotState::Connected { addr: addr_a, format };
+            let mut slots = [connected_a, verified_b];
+            let mut flags = [true, true];
+            let mut defer_verified = true;
+            let cleared = reconcile_clear_peer(&mut slots, &mut flags, &mut defer_verified);
+            assert_eq!(cleared.as_slice(), &[1]);
+            assert_eq!(slots, [connected_a, SlotState::NoAddr]);
+            assert_eq!(flags, [true, false]);
+            assert!(!defer_verified);
+            slots[0] = on_session_ended(slots[0], SessionEnd::Disconnected, flags[0]);
+            assert_eq!(slots, [SlotState::NoAddr, SlotState::NoAddr]);
+
+            // A ClearPeerEvent published between scan waits (e.g. during session.stop()) is
+            // retained by the persistent subscriber and drained at the top of the next loop.
+            publish_event(ClearPeerEvent);
+            assert!(poll_pending_clear_peer(&mut clear_peer_sub));
+            mark_peers_cleared();
+            assert!(take_peer_cleared(0));
+        });
     }
 }

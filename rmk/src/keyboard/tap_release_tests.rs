@@ -1,17 +1,20 @@
 #![cfg(not(feature = "_no_usb"))]
 
 use embassy_time::{Duration, Instant};
+use rmk_types::action::{Action, KeyAction};
 use rmk_types::connection::UsbState;
-use rmk_types::keycode::HidKeyCode;
+use rmk_types::keycode::{HidKeyCode, KeyCode};
 use rmk_types::modifier::ModifierCombination;
-use rmk_types::morse::{MorseMode, MorseProfile};
+use rmk_types::morse::{Morse, MorseMode, MorseProfile};
 
-use super::test::{create_test_keyboard, create_test_keyboard_with_config};
+use super::test::{create_test_keyboard, create_test_keyboard_with_config, get_keymap};
 use crate::channel::USB_REPORT_CHANNEL;
-use crate::config::BehaviorConfig;
+use crate::config::{BehaviorConfig, Hand, PositionalConfig};
 use crate::event::{KeyPos, KeyboardEvent, KeyboardEventSource};
 use crate::hid::Report;
 use crate::k;
+use crate::keyboard::Keyboard;
+use crate::keymap::{KeyMap, KeymapData};
 use crate::test_support::test_block_on as block_on;
 
 #[test]
@@ -210,6 +213,94 @@ fn osl_consumed_by_pending_tap_release_before_buffered_key_layer_lookup() {
             panic!("expected Kc2 release report")
         };
         assert_eq!(kc2_up.keycodes, [0; 6]);
+        assert!(USB_REPORT_CHANNEL.try_receive().is_err());
+    });
+}
+
+#[test]
+fn osl_consumed_by_unilateral_tap_before_permissive_hold_layer_lookup() {
+    crate::test_support::reset_connection_status();
+    crate::state::set_ctrl_gui_swap_mask(0);
+    crate::state::set_usb_state(UsbState::Configured);
+    USB_REPORT_CHANNEL.clear();
+
+    block_on(async {
+        let uni_profile = MorseProfile::new(Some(true), Some(MorseMode::PermissiveHold), Some(200), Some(200));
+        let hold_profile = MorseProfile::new(Some(false), Some(MorseMode::PermissiveHold), Some(200), Some(200));
+        let tap_z = Action::Key(KeyCode::Hid(HidKeyCode::Z));
+        let double_x = Action::Key(KeyCode::Hid(HidKeyCode::X));
+        let td = Morse::new_from_vial(tap_z, Action::No, Action::No, double_x, uni_profile);
+        let mut behavior = BehaviorConfig::default();
+        let _ = behavior.morse.profiles.push(uni_profile);
+        let _ = behavior.morse.profiles.push(hold_profile);
+        let _ = behavior.morse.morses.push(td);
+
+        let mut hand = [[Hand::Left; 14]; 5];
+        for row in &mut hand {
+            row[7..].fill(Hand::Right);
+        }
+        let behavior_ref = Box::leak(Box::new(behavior));
+        let per_key_ref = Box::leak(Box::new(PositionalConfig::new(hand)));
+        let data_ref = Box::leak(Box::new(KeymapData::new(get_keymap())));
+        let keymap = KeyMap::new(data_ref, behavior_ref, per_key_ref).await;
+        let keymap_ref = Box::leak(Box::new(keymap));
+        let mut keyboard = Keyboard::new(keymap_ref);
+
+        let osl_pos = KeyboardEventSource::Key(KeyPos { row: 0, col: 0 });
+        let td_pos = KeyboardEventSource::Key(KeyPos { row: 0, col: 1 });
+        let hold_pos = KeyboardEventSource::Key(KeyPos { row: 0, col: 8 });
+        keyboard.keymap.set_action_at(osl_pos, 0, crate::osl!(1));
+        keyboard.keymap.set_action_at(td_pos, 0, KeyAction::Morse(0));
+        keyboard.keymap.set_action_at(td_pos, 1, crate::a!(Transparent));
+        keyboard.keymap.set_action_at(hold_pos, 0, crate::thp!(C, D, 1));
+        keyboard.keymap.set_action_at(hold_pos, 1, crate::thp!(E, F, 1));
+
+        // Arm OSL(1), tap left-hand TD(0) once so it waits in Released(TAP), press right-hand
+        // permissive-hold (0, 8), then tap left-hand (0, 2) (Kc2 on Layer 0, F2 on Layer 1).
+        keyboard.process_inner(KeyboardEvent::key(0, 0, true)).await;
+        keyboard.process_inner(KeyboardEvent::key(0, 0, false)).await;
+        keyboard.process_inner(KeyboardEvent::key(0, 1, true)).await;
+        embassy_time::MockDriver::get().advance(Duration::from_millis(20));
+        keyboard.process_inner(KeyboardEvent::key(0, 1, false)).await;
+        embassy_time::MockDriver::get().advance(Duration::from_millis(20));
+        keyboard.process_inner(KeyboardEvent::key(0, 8, true)).await;
+        embassy_time::MockDriver::get().advance(Duration::from_millis(20));
+        keyboard.process_inner(KeyboardEvent::key(0, 2, true)).await;
+        embassy_time::MockDriver::get().advance(Duration::from_millis(20));
+        keyboard.process_inner(KeyboardEvent::key(0, 2, false)).await;
+
+        let Report::KeyboardReport(z_down) = USB_REPORT_CHANNEL.try_receive().unwrap() else {
+            panic!("expected Z press report")
+        };
+        assert_eq!(z_down.keycodes[0], HidKeyCode::Z as u8);
+
+        let Report::KeyboardReport(z_up) = USB_REPORT_CHANNEL.try_receive().unwrap() else {
+            panic!("expected Z release report")
+        };
+        assert_eq!(z_up.keycodes, [0; 6]);
+
+        // Z's release consumed OSL(1) before (0, 8)'s layer lookup, so (0, 8) holds Layer 0's D, not Layer 1's F.
+        let Report::KeyboardReport(d_down) = USB_REPORT_CHANNEL.try_receive().unwrap() else {
+            panic!("expected D hold report")
+        };
+        assert_eq!(d_down.keycodes[0], HidKeyCode::D as u8);
+
+        let Report::KeyboardReport(kc2_down) = USB_REPORT_CHANNEL.try_receive().unwrap() else {
+            panic!("expected D + Kc2 report")
+        };
+        assert_eq!(&kc2_down.keycodes[..2], &[HidKeyCode::D as u8, HidKeyCode::Kc2 as u8]);
+
+        let Report::KeyboardReport(kc2_up) = USB_REPORT_CHANNEL.try_receive().unwrap() else {
+            panic!("expected D held after Kc2 release")
+        };
+        assert_eq!(kc2_up.keycodes[0], HidKeyCode::D as u8);
+        assert_eq!(kc2_up.keycodes[1], 0);
+
+        keyboard.process_inner(KeyboardEvent::key(0, 8, false)).await;
+        let Report::KeyboardReport(d_up) = USB_REPORT_CHANNEL.try_receive().unwrap() else {
+            panic!("expected final release report")
+        };
+        assert_eq!(d_up.keycodes, [0; 6]);
         assert!(USB_REPORT_CHANNEL.try_receive().is_err());
     });
 }
