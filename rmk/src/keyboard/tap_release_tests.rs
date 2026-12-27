@@ -158,3 +158,58 @@ fn key_with_modifier_roll_emits_intermediate_modifier_release_report() {
         assert!(USB_REPORT_CHANNEL.try_receive().is_err());
     });
 }
+
+#[test]
+fn osl_consumed_by_pending_tap_release_before_buffered_key_layer_lookup() {
+    crate::test_support::reset_connection_status();
+    crate::state::set_ctrl_gui_swap_mask(0);
+    crate::state::set_usb_state(UsbState::Configured);
+    USB_REPORT_CHANNEL.clear();
+
+    block_on(async {
+        let mut behavior = BehaviorConfig::default();
+        let _ = behavior.morse.profiles.push(
+            MorseProfile::new(Some(false), Some(MorseMode::PermissiveHold), Some(200), Some(200))
+                .with_quick_tap_timeout_ms(Some(200)),
+        );
+        let mut keyboard = create_test_keyboard_with_config(behavior);
+        let osl_pos = KeyboardEventSource::Key(KeyPos { row: 0, col: 0 });
+        let lt_pos = KeyboardEventSource::Key(KeyPos { row: 0, col: 1 });
+        keyboard.keymap.set_action_at(osl_pos, 0, crate::osl!(1));
+        keyboard.keymap.set_action_at(lt_pos, 0, crate::ltp!(1, Space, 0));
+        keyboard.keymap.set_action_at(lt_pos, 1, crate::a!(Transparent));
+
+        // Arm OSL(1), press permissive-hold LT(1, Space, 0) with quick-tap, press (0, 2)
+        // (Kc2 on Layer 0, F2 on Layer 1), then release LT before its hold timeout.
+        keyboard.process_inner(KeyboardEvent::key(0, 0, true)).await;
+        keyboard.process_inner(KeyboardEvent::key(0, 0, false)).await;
+        keyboard.process_inner(KeyboardEvent::key(0, 1, true)).await;
+        embassy_time::MockDriver::get().advance(Duration::from_millis(30));
+        keyboard.process_inner(KeyboardEvent::key(0, 2, true)).await;
+        embassy_time::MockDriver::get().advance(Duration::from_millis(30));
+        keyboard.process_inner(KeyboardEvent::key(0, 1, false)).await;
+
+        let Report::KeyboardReport(space_down) = USB_REPORT_CHANNEL.try_receive().unwrap() else {
+            panic!("expected Space press report")
+        };
+        assert_eq!(space_down.keycodes[0], HidKeyCode::Space as u8);
+
+        let Report::KeyboardReport(space_up) = USB_REPORT_CHANNEL.try_receive().unwrap() else {
+            panic!("expected Space release report")
+        };
+        assert_eq!(space_up.keycodes, [0; 6]);
+
+        // Space's release consumed OSL(1), so the buffered key resolves on Layer 0 (Kc2), not Layer 1 (F2).
+        let Report::KeyboardReport(kc2_down) = USB_REPORT_CHANNEL.try_receive().unwrap() else {
+            panic!("expected Kc2 press report")
+        };
+        assert_eq!(kc2_down.keycodes[0], HidKeyCode::Kc2 as u8);
+
+        keyboard.process_inner(KeyboardEvent::key(0, 2, false)).await;
+        let Report::KeyboardReport(kc2_up) = USB_REPORT_CHANNEL.try_receive().unwrap() else {
+            panic!("expected Kc2 release report")
+        };
+        assert_eq!(kc2_up.keycodes, [0; 6]);
+        assert!(USB_REPORT_CHANNEL.try_receive().is_err());
+    });
+}

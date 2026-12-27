@@ -121,7 +121,9 @@ fn slot_state_from_peer(peer: Option<PeerAddress>) -> SlotState {
             } else {
                 AdvFormat::Current
             },
-            format_verified: true,
+            // Re-verify once per boot so a reflashed peripheral cannot stay pinned to a
+            // stale codec indefinitely; runtime disconnects preserve `format_verified`.
+            format_verified: false,
         },
         _ => SlotState::NoAddr,
     }
@@ -140,6 +142,75 @@ fn on_session_ended(slot: SlotState, end: SessionEnd, peer_cleared: bool) -> Slo
             }
         }
         SlotState::NoAddr => SlotState::NoAddr,
+    }
+}
+
+/// Next radio operation chosen by [`scan_and_connect_peripherals`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CentralAction {
+    ConnectVerified,
+    VerifyFormats,
+    DiscoverNew,
+    WaitSessionEnd,
+    WaitWakeup,
+}
+
+fn next_central_action(slots: &[SlotState], sleeping: bool, defer_verified: bool) -> CentralAction {
+    let mut has_verified = false;
+    let mut has_unverified = false;
+    let mut has_no_addr = false;
+    let mut all_connected = true;
+    for slot in slots {
+        match slot {
+            SlotState::Disconnected {
+                format_verified: true, ..
+            } => {
+                has_verified = true;
+                all_connected = false;
+            }
+            SlotState::Disconnected {
+                format_verified: false, ..
+            } => {
+                has_unverified = true;
+                all_connected = false;
+            }
+            SlotState::NoAddr => {
+                has_no_addr = true;
+                all_connected = false;
+            }
+            SlotState::Connected { .. } => {}
+        }
+    }
+    let can_defer = has_unverified || (!sleeping && has_no_addr);
+    if has_verified && !(defer_verified && can_defer) {
+        CentralAction::ConnectVerified
+    } else if has_unverified {
+        CentralAction::VerifyFormats
+    } else if all_connected {
+        CentralAction::WaitSessionEnd
+    } else if sleeping || !has_no_addr {
+        CentralAction::WaitWakeup
+    } else {
+        CentralAction::DiscoverNew
+    }
+}
+
+/// Decode a GATT notification from a split peripheral and reject frames that
+/// are undecodable or carry central-to-peripheral-only variants (such as stock
+/// `BatteryState` variant 8 misdecoded under the current enum).
+fn decode_central_notification(data: &[u8], legacy: bool) -> Result<SplitMessage, SplitDriverError> {
+    let message = if legacy {
+        super::legacy::decode_legacy(data)?
+    } else {
+        postcard::from_bytes(data).map_err(|_| SplitDriverError::DeserializeError)?
+    };
+    if matches!(
+        message,
+        SplitMessage::Key(_) | SplitMessage::Pointing(_) | SplitMessage::BatteryStatus(_)
+    ) {
+        Ok(message)
+    } else {
+        Err(SplitDriverError::DeserializeError)
     }
 }
 
@@ -240,14 +311,19 @@ pub(crate) async fn scan_and_connect_peripherals<'a, C: Controller + CentralCmds
     }
 
     let mut central = stack.central();
+    let mut defer_verified = false;
     wait_for_stack_started().await;
     loop {
         // Keep the verified peer format across normal runtime disconnects so central
         // connects directly to the peripheral's 10s directed advertisement; re-verify
-        // passively only after GATT discovery/auth failure or explicit ClearPeer.
+        // passively only after GATT/codec/auth failure or explicit ClearPeer.
         while let Ok((id, end)) = ended.try_receive() {
+            let was_connected = matches!(peripheral_slots[id], SlotState::Connected { .. });
             let cleared = take_peer_cleared(id);
             peripheral_slots[id] = on_session_ended(peripheral_slots[id], end, cleared);
+            if was_connected && !cleared && end == SessionEnd::Disconnected {
+                defer_verified = false;
+            }
         }
         for (id, slot) in peripheral_slots.iter_mut().enumerate() {
             if take_peer_cleared(id) && !matches!(slot, SlotState::NoAddr) {
@@ -277,7 +353,8 @@ pub(crate) async fn scan_and_connect_peripherals<'a, C: Controller + CentralCmds
                 }
             }
         }
-        if !verified_pending.is_empty() {
+        let action = next_central_action(&peripheral_slots, crate::state::current_sleep_state(), defer_verified);
+        if action == CentralAction::ConnectVerified {
             // Connect to `Disconnected` peripherals whose advertised format is verified.
             let targets: heapless::Vec<Address, { crate::NUM_SPLIT_PERIPHERALS }> =
                 verified_pending.iter().map(|(_, addr, _)| Address::random(*addr)).collect();
@@ -338,12 +415,16 @@ pub(crate) async fn scan_and_connect_peripherals<'a, C: Controller + CentralCmds
                     true
                 }
             };
-            // If connecting to the peripheral failed, and the central is sleeping,
-            // don't keep connecting, just wait.
-            if !connected {
+            // If connecting to the peripheral failed, allow unverified/NoAddr slots a
+            // scan turn next, and pause while the central is sleeping.
+            if connected {
+                defer_verified = false;
+            } else {
+                defer_verified = true;
                 wait_until_wakeup(ended).await;
             }
-        } else if !unverified_pending.is_empty() {
+        } else if action == CentralAction::VerifyFormats {
+            defer_verified = false;
             // Confirm the current advertised wire format of known peripheral address(es)
             // before opening a session, so reflashing between stock and current firmware
             // on the same FICR address refreshes the codec instead of reusing a stale tag.
@@ -395,17 +476,15 @@ pub(crate) async fn scan_and_connect_peripherals<'a, C: Controller + CentralCmds
                     wait_until_wakeup(ended).await;
                 }
             }
-        } else if peripheral_slots
-            .iter()
-            .all(|s| matches!(s, SlotState::Connected { .. }))
-        {
+        } else if action == CentralAction::WaitSessionEnd {
             // All peripherals are connected: wait until a session ends.
             ended.ready_to_receive().await;
-        } else if crate::state::current_sleep_state() {
+        } else if action == CentralAction::WaitWakeup {
             // There's empty peripheral slot, and the central is sleeping,
             // don't scanning, just wait.
             wait_until_wakeup(ended).await;
         } else {
+            defer_verified = false;
             // Place the `NoAddr` peripherals by scanning for them.
             info!("Start scanning peripherals");
             PERIPHERAL_FOUND.reset();
@@ -755,10 +834,10 @@ async fn run_central_manager_task<
     info!("Updating connection parameters for peripheral");
     update_conn_params(stack, conn, &default_split_conn_params()).await;
 
-    let gatt_ready = Cell::new(false);
+    let session_end = Cell::new(SessionEnd::ReverifyFormat);
     match select3(
         ble_central_task(&client, conn),
-        discover_and_run_manager(id, &client, format, matrix_config, &gatt_ready),
+        discover_and_run_manager(id, &client, format, matrix_config, &session_end),
         update_conn_params_on_sleep_change(stack, conn),
     )
     .await
@@ -773,11 +852,7 @@ async fn run_central_manager_task<
             if let Err(e) = result {
                 error!("BLE central manager error: {:?}", e);
             }
-            if gatt_ready.get() {
-                SessionEnd::Disconnected
-            } else {
-                SessionEnd::ReverifyFormat
-            }
+            session_end.get()
         }
         Either3::Third(result) => {
             if let Err(e) = result {
@@ -822,12 +897,12 @@ async fn ble_central_task<'a, C: Controller + ControllerCmdAsync<LeSetPhy>, P: P
 
 /// Discover the split service on the connected peripheral, then run its
 /// [`PeripheralManager`] over the GATT link.
-async fn discover_and_run_manager<C: Controller + ControllerCmdAsync<LeSetPhy>, P: PacketPool>(
+async fn discover_and_run_manager<'c, C: Controller + ControllerCmdAsync<LeSetPhy>, P: PacketPool>(
     id: usize,
-    client: &GattClient<'_, C, P, 10>,
+    client: &'c GattClient<'_, C, P, 10>,
     format: AdvFormat,
     matrix_config: PeripheralMatrixConfig,
-    gatt_ready: &Cell<bool>,
+    session_end: &'c Cell<SessionEnd>,
 ) -> Result<(), BleHostError<C::Error>> {
     let services = client
         .services_by_uuid(&Uuid::new_long(SPLIT_SERVICE_UUID.to_le_bytes()))
@@ -850,11 +925,12 @@ async fn discover_and_run_manager<C: Controller + ControllerCmdAsync<LeSetPhy>, 
         listener,
         message_to_peripheral,
         client,
+        session_end,
         legacy: format == AdvFormat::Legacy,
     };
     #[cfg(not(feature = "custom_message"))]
     {
-        gatt_ready.set(true);
+        session_end.set(SessionEnd::Disconnected);
         PeripheralManager::new(split_ble_driver, id, matrix_config).run().await;
     }
     // A peripheral built without `custom_message` has no such characteristics;
@@ -883,7 +959,7 @@ async fn discover_and_run_manager<C: Controller + ControllerCmdAsync<LeSetPhy>, 
             Some(characteristic) => Some(client.subscribe(characteristic, false).await?),
             None => None,
         };
-        gatt_ready.set(true);
+        session_end.set(SessionEnd::Disconnected);
 
         let from_peripheral = async {
             match incoming.as_mut() {
@@ -933,6 +1009,7 @@ struct BleSplitCentralDriver<'a, 'b, 'c, C: Controller + ControllerCmdAsync<LeSe
     listener: NotificationListener<'b, { trouble_host::config::GATT_CLIENT_NOTIFICATION_MTU }>,
     message_to_peripheral: Characteristic<GattSplitMessage>,
     client: &'c GattClient<'a, C, P, 10>,
+    session_end: &'c Cell<SessionEnd>,
     legacy: bool,
 }
 
@@ -941,10 +1018,10 @@ impl<'a, 'b, 'c, C: Controller + ControllerCmdAsync<LeSetPhy>, P: PacketPool> Sp
 {
     async fn read(&mut self) -> Result<SplitMessage, SplitDriverError> {
         let data = self.listener.next().await;
-        let message = if self.legacy {
-            super::legacy::decode_legacy(data.as_ref())?
-        } else {
-            postcard::from_bytes(data.as_ref()).map_err(|_| SplitDriverError::DeserializeError)?
+        let Ok(message) = decode_central_notification(data.as_ref(), self.legacy) else {
+            warn!("Split notification rejected by codec, requesting re-verification");
+            self.session_end.set(SessionEnd::ReverifyFormat);
+            return Err(SplitDriverError::Disconnected);
         };
         debug!("Received split message: {:?}", message);
 
@@ -1093,7 +1170,8 @@ mod scan_tests {
     use trouble_host::prelude::Address;
 
     use super::{
-        AdvFormat, PENDING_ADV_SEEN, PERIPHERAL_FOUND, PeerAddress, SCAN_TEST_LOCK, ScanHandler, SessionEnd, SlotState,
+        AdvFormat, CentralAction, PENDING_ADV_SEEN, PERIPHERAL_FOUND, PeerAddress, SCAN_TEST_LOCK, ScanHandler,
+        SessionEnd, SlotState, SplitDriverError, SplitMessage, decode_central_notification, next_central_action,
         on_session_ended, reconcile_verified_peripheral, set_watched_pending, slot_state_from_peer,
     };
 
@@ -1281,8 +1359,9 @@ mod scan_tests {
             SlotState::NoAddr
         );
 
-        // Persisted valid peer (both Current and stock-RMK Legacy) starts verified so central
-        // connects directly to the peripheral's initial 10s directed advertisement.
+        // Persisted valid peer starts unverified on cold boot so a reflashed peripheral cannot
+        // stay pinned to a stale codec; once verified, runtime disconnects stay verified so
+        // central connects directly to the peripheral's 10s directed advertisement.
         for format in [AdvFormat::Current, AdvFormat::Legacy] {
             let peer = PeerAddress::new_with_format(0, true, raw_addr, format);
             assert_eq!(
@@ -1290,7 +1369,7 @@ mod scan_tests {
                 SlotState::Disconnected {
                     addr: raw_addr,
                     format,
-                    format_verified: true,
+                    format_verified: false,
                 }
             );
 
@@ -1305,7 +1384,7 @@ mod scan_tests {
                 }
             );
 
-            // GATT discovery failure or auth rejection triggers passive format re-verification.
+            // GATT discovery failure, codec rejection, or auth rejection triggers re-verification.
             assert_eq!(
                 on_session_ended(connected, SessionEnd::ReverifyFormat, false),
                 SlotState::Disconnected {
@@ -1321,5 +1400,109 @@ mod scan_tests {
                 SlotState::NoAddr
             );
         }
+    }
+
+    #[test]
+    fn codec_mismatch_rejects_cross_format_and_central_only_notifications() {
+        use rmk_types::battery::BatteryStatus;
+
+        use crate::event::KeyboardEvent;
+        use crate::split::SPLIT_MESSAGE_MAX_SIZE;
+
+        let mut buf = [0u8; SPLIT_MESSAGE_MAX_SIZE];
+        let status = BatteryStatus::Unavailable;
+
+        // Valid peripheral -> central frames succeed under their matching codec.
+        let current_key = postcard::to_slice(&SplitMessage::Key(KeyboardEvent::key(1, 2, true)), &mut buf).unwrap();
+        assert!(matches!(
+            decode_central_notification(current_key, false),
+            Ok(SplitMessage::Key(_))
+        ));
+        let current_batt = postcard::to_slice(&SplitMessage::BatteryStatus(status.into()), &mut buf).unwrap();
+        assert!(matches!(
+            decode_central_notification(current_batt, false),
+            Ok(SplitMessage::BatteryStatus(_))
+        ));
+        // Current BatteryStatus sent to Legacy codec fails decoding.
+        assert!(matches!(
+            decode_central_notification(current_batt, true),
+            Err(SplitDriverError::DeserializeError)
+        ));
+        assert!(matches!(
+            decode_central_notification(&[0, 1, 0, 1, 2], true),
+            Ok(SplitMessage::Key(_))
+        ));
+        assert!(matches!(
+            decode_central_notification(&[8, 1, 73], true),
+            Ok(SplitMessage::BatteryStatus(_))
+        ));
+
+        // Stock Legacy BatteryState frames (variant 8) and central-only variants fail Current codec.
+        for legacy_batt in [&[8, 0][..], &[8, 1, 73][..], &[8, 2][..]] {
+            assert!(matches!(
+                decode_central_notification(legacy_batt, false),
+                Err(SplitDriverError::DeserializeError)
+            ));
+        }
+        for central_only in [SplitMessage::LedState(true), SplitMessage::SleepState(false)] {
+            let bytes = postcard::to_slice(&central_only, &mut buf).unwrap();
+            assert!(matches!(
+                decode_central_notification(bytes, false),
+                Err(SplitDriverError::DeserializeError)
+            ));
+        }
+    }
+
+    #[test]
+    fn unavailable_verified_peer_alternates_with_discovery_and_verification() {
+        let addr_a = [1, 2, 3, 4, 5, 0xC6];
+        let addr_b = [9, 8, 7, 6, 5, 0xC4];
+        let verified_a = SlotState::Disconnected {
+            addr: addr_a,
+            format: AdvFormat::Current,
+            format_verified: true,
+        };
+        let unverified_b = SlotState::Disconnected {
+            addr: addr_b,
+            format: AdvFormat::Legacy,
+            format_verified: false,
+        };
+
+        // Single verified slot always reconnects directly, even after a timeout.
+        assert_eq!(
+            next_central_action(&[verified_a], false, false),
+            CentralAction::ConnectVerified
+        );
+        assert_eq!(
+            next_central_action(&[verified_a], false, true),
+            CentralAction::ConnectVerified
+        );
+
+        // Verified slot + NoAddr slot: tries fast connect first, then yields a discovery turn
+        // when awake, but avoids scanning for NoAddr while asleep.
+        let mixed_no_addr = [verified_a, SlotState::NoAddr];
+        assert_eq!(
+            next_central_action(&mixed_no_addr, false, false),
+            CentralAction::ConnectVerified
+        );
+        assert_eq!(
+            next_central_action(&mixed_no_addr, false, true),
+            CentralAction::DiscoverNew
+        );
+        assert_eq!(
+            next_central_action(&mixed_no_addr, true, true),
+            CentralAction::ConnectVerified
+        );
+
+        // Verified slot + unverified slot: alternates fast connect with format verification.
+        let mixed_unverified = [verified_a, unverified_b];
+        assert_eq!(
+            next_central_action(&mixed_unverified, false, false),
+            CentralAction::ConnectVerified
+        );
+        assert_eq!(
+            next_central_action(&mixed_unverified, false, true),
+            CentralAction::VerifyFormats
+        );
     }
 }

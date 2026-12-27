@@ -664,6 +664,7 @@ impl<'a> Keyboard<'a> {
                     let trigger_normal = matches!(decision_for_current_key, KeyBehaviorDecision::CleanBuffer);
 
                     if trigger_normal && let Some(held_key) = self.held_buffer.remove_if(|k| k.event.source == source) {
+                        self.flush_pending_tap_release().await;
                         debug!("Cleaning buffered normal key");
                         let action = if keyboard_state_updated && held_key.event.source.is_physical() {
                             self.keymap.get_action_with_layer_cache(held_key.event)

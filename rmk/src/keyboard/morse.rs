@@ -265,6 +265,7 @@ impl<'a> Keyboard<'a> {
 
         // Trigger all non morse keys in the buffer
         while let Some(key) = self.held_buffer.remove_if(|k| !k.action.is_morse()) {
+            self.flush_pending_tap_release().await;
             debug!("Trigger non-morse key: {:?}", key);
             let action = if key.event.source.is_physical() {
                 self.keymap.get_action_with_layer_cache(key.event)
