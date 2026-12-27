@@ -12,6 +12,18 @@ pub mod bidirectional_matrix;
 pub mod direct_pin;
 pub mod hc595_matrix;
 
+/// CPU cycles to wait after driving a matrix output pin high or low so diode-isolated
+/// row lines and trace capacitance settle before reading inputs or switching columns
+/// (~1.5 µs at 64 MHz on nRF52840; ~21 µs across 14 transitions per 7-column scan).
+#[cfg(all(target_arch = "arm", target_os = "none"))]
+const MATRIX_IO_SETTLE_CYCLES: u32 = 96;
+
+#[inline(always)]
+fn matrix_io_settle_delay() {
+    #[cfg(all(target_arch = "arm", target_os = "none"))]
+    cortex_m::asm::delay(MATRIX_IO_SETTLE_CYCLES);
+}
+
 /// Recording the matrix pressed state
 #[cfg(feature = "host_lock")]
 pub struct MatrixState {
@@ -369,6 +381,7 @@ where
                 // Select the matrix output before sampling its inputs.
                 if let Some(out_pin) = self.get_output_pins_mut().get_mut(out_idx) {
                     out_pin.set_high().ok();
+                    matrix_io_settle_delay();
                 }
                 let in_start = if out_idx == out_idx_start { in_idx_start } else { 0 };
 
@@ -398,6 +411,7 @@ where
                         // Pull it back to low before returning
                         if let Some(out_pin) = self.get_output_pins_mut().get_mut(out_idx) {
                             out_pin.set_low().ok();
+                            matrix_io_settle_delay();
                         }
                         return KeyboardEvent::key(
                             (row_idx + ROW_OFFSET) as u8,
@@ -417,6 +431,7 @@ where
                 // Pull it back to low
                 if let Some(out_pin) = self.get_output_pins_mut().get_mut(out_idx) {
                     out_pin.set_low().ok();
+                    matrix_io_settle_delay();
                 }
             }
 
@@ -528,4 +543,63 @@ impl<const ROW: usize, const COL: usize> TestMatrix<ROW, COL> {
 impl<const ROW: usize, const COL: usize> MatrixTrait<ROW, COL> for TestMatrix<ROW, COL> {
     #[cfg(feature = "async_matrix")]
     async fn wait_for_key(&mut self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use embedded_hal_mock::eh1::digital::{Mock, State, Transaction};
+
+    use super::{InputDevice, KeyState, Matrix};
+    use crate::debounce::{DebounceState, DebouncerTrait};
+    use crate::event::KeyboardEvent;
+    use crate::test_support::test_block_on;
+
+    struct ImmediateDebouncer;
+
+    impl<const ROW: usize, const COL: usize> DebouncerTrait<ROW, COL> for ImmediateDebouncer {
+        fn detect_change_with_debounce(
+            &mut self,
+            _row_idx: usize,
+            _col_idx: usize,
+            key_active: bool,
+            key_state: &KeyState,
+        ) -> DebounceState {
+            if key_active != key_state.pressed {
+                DebounceState::Debounced
+            } else {
+                DebounceState::Ignored
+            }
+        }
+    }
+
+    #[test]
+    fn read_event_drives_each_column_low_before_switching_or_returning() {
+        let row0 = Mock::new(&[
+            Transaction::get(State::Low),
+            Transaction::get(State::High),
+            Transaction::get(State::High),
+        ]);
+        let row1 = Mock::new(&[Transaction::get(State::Low), Transaction::get(State::High)]);
+        let col0 = Mock::new(&[Transaction::set(State::High), Transaction::set(State::Low)]);
+        let col1 = Mock::new(&[
+            Transaction::set(State::High),
+            Transaction::set(State::Low),
+            Transaction::set(State::High),
+            Transaction::set(State::Low),
+        ]);
+
+        let mut matrix = Matrix::<_, _, _, 2, 2, true, 0, 7>::new([row0, row1], [col0, col1], ImmediateDebouncer);
+
+        test_block_on(async {
+            assert_eq!(matrix.read_event().await, KeyboardEvent::key(0, 8, true));
+            assert_eq!(matrix.read_event().await, KeyboardEvent::key(1, 8, true));
+        });
+
+        for mut pin in matrix.row_pins {
+            pin.done();
+        }
+        for mut pin in matrix.col_pins {
+            pin.done();
+        }
+    }
 }

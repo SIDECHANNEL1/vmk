@@ -107,6 +107,139 @@ pub(crate) fn current_peripheral_status(id: usize) -> Option<PeripheralStatus> {
     })
 }
 
+/// Maximum number of matrix positions tracked per peripheral (covers RMK's 240-key ceiling).
+const MAX_PERIPHERAL_MATRIX_KEYS: usize = 256;
+const PERIPHERAL_KEY_WORDS: usize = MAX_PERIPHERAL_MATRIX_KEYS / 64;
+const MAX_PERIPHERAL_EXTRA_SOURCES: usize = 4;
+
+/// Active pressed inputs received from one split peripheral, tracked on the
+/// central so a link drop releases only positions that were actually held.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PeripheralKeyState {
+    matrix_pressed: [u64; PERIPHERAL_KEY_WORDS],
+    extra_pressed: [Option<KeyboardEventSource>; MAX_PERIPHERAL_EXTRA_SOURCES],
+}
+
+impl PeripheralKeyState {
+    pub(crate) const fn new() -> Self {
+        Self {
+            matrix_pressed: [0; PERIPHERAL_KEY_WORDS],
+            extra_pressed: [None; MAX_PERIPHERAL_EXTRA_SOURCES],
+        }
+    }
+
+    /// Update pressed tracking for `event` and map peripheral-local matrix
+    /// coordinates into central global coordinates. Returns `None` for
+    /// out-of-bounds matrix positions or unmatched releases.
+    pub(crate) fn record_and_map(
+        &mut self,
+        config: PeripheralMatrixConfig,
+        event: KeyboardEvent,
+    ) -> Option<KeyboardEvent> {
+        match event.source {
+            KeyboardEventSource::Key(key_pos) => {
+                if key_pos.row >= config.rows || key_pos.col >= config.cols {
+                    return None;
+                }
+                let bit_index = usize::from(key_pos.row) * usize::from(config.cols) + usize::from(key_pos.col);
+                let mapped = KeyboardEvent::key(
+                    key_pos.row + config.row_offset,
+                    key_pos.col + config.col_offset,
+                    event.pressed,
+                );
+                let Some(word) = self.matrix_pressed.get_mut(bit_index / 64) else {
+                    return Some(mapped);
+                };
+                let mask = 1u64 << (bit_index % 64);
+                if event.pressed {
+                    *word |= mask;
+                    Some(mapped)
+                } else if *word & mask != 0 {
+                    *word &= !mask;
+                    Some(mapped)
+                } else {
+                    None
+                }
+            }
+            source => {
+                if event.pressed {
+                    if !self.extra_pressed.contains(&Some(source))
+                        && let Some(slot) = self.extra_pressed.iter_mut().find(|slot| slot.is_none())
+                    {
+                        *slot = Some(source);
+                    }
+                    Some(event)
+                } else if let Some(slot) = self.extra_pressed.iter_mut().find(|slot| **slot == Some(source)) {
+                    *slot = None;
+                    Some(event)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Yield synthetic release events for every active input tracked in `self`.
+    pub(crate) fn into_releases(self, config: PeripheralMatrixConfig) -> impl Iterator<Item = KeyboardEvent> {
+        let cols = usize::from(config.cols);
+        let total = (usize::from(config.rows) * cols).min(MAX_PERIPHERAL_MATRIX_KEYS);
+        let matrix_releases = (0..total).filter_map(move |bit_index| {
+            let mask = 1u64 << (bit_index % 64);
+            if self.matrix_pressed[bit_index / 64] & mask != 0 {
+                let row = (bit_index / cols) as u8;
+                let col = (bit_index % cols) as u8;
+                Some(KeyboardEvent::key(
+                    row + config.row_offset,
+                    col + config.col_offset,
+                    false,
+                ))
+            } else {
+                None
+            }
+        });
+        let extra_releases = self
+            .extra_pressed
+            .into_iter()
+            .flatten()
+            .map(|source| KeyboardEvent { pressed: false, source });
+        matrix_releases.chain(extra_releases)
+    }
+}
+
+static PERIPHERAL_KEYS: BlockingMutex<crate::RawMutex, Cell<[PeripheralKeyState; crate::NUM_SPLIT_PERIPHERALS]>> =
+    BlockingMutex::new(Cell::new([PeripheralKeyState::new(); crate::NUM_SPLIT_PERIPHERALS]));
+
+fn record_peripheral_key(id: usize, config: PeripheralMatrixConfig, event: KeyboardEvent) -> Option<KeyboardEvent> {
+    PERIPHERAL_KEYS.lock(|keys| {
+        let mut all = keys.get();
+        let slot = all.get_mut(id)?;
+        let mapped = slot.record_and_map(config, event);
+        keys.set(all);
+        mapped
+    })
+}
+
+pub(crate) fn take_peripheral_key_state(id: usize) -> PeripheralKeyState {
+    PERIPHERAL_KEYS.lock(|keys| {
+        let mut all = keys.get();
+        let Some(slot) = all.get_mut(id) else {
+            return PeripheralKeyState::new();
+        };
+        let taken = core::mem::take(slot);
+        keys.set(all);
+        taken
+    })
+}
+
+/// Clear tracked pressed state for peripheral `id` and publish synthetic
+/// release events for any keys or inputs still held when its connection ended.
+pub(crate) async fn release_peripheral_keys(id: usize, matrix_config: PeripheralMatrixConfig) {
+    let state = take_peripheral_key_state(id);
+    for event in state.into_releases(matrix_config) {
+        publish_event_async(event).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use rmk_types::battery::ChargeState;
@@ -143,6 +276,219 @@ mod tests {
         let encoded = postcard::to_slice(&SplitMessage::BatteryStatus(status.into()), &mut buffer).unwrap();
         let decoded: SplitMessage = postcard::from_bytes(encoded).unwrap();
         assert!(matches!(decoded, SplitMessage::BatteryStatus(event) if event.0 == status));
+    }
+
+    #[test]
+    fn disconnect_release_set_maps_held_positions_and_ignores_unpressed() {
+        use crate::event::KeyboardEvent;
+        use crate::input_device::rotary_encoder::Direction;
+        use crate::split::PeripheralMatrixConfig;
+
+        // Cornix LP right half: 4x7 local matrix mapped to global cols 7..=13.
+        let cornix_right = PeripheralMatrixConfig {
+            rows: 4,
+            cols: 7,
+            row_offset: 0,
+            col_offset: 7,
+        };
+        let mut state = super::PeripheralKeyState::new();
+
+        // Out-of-bounds local coordinates and unmatched releases are ignored.
+        assert_eq!(state.record_and_map(cornix_right, KeyboardEvent::key(4, 0, true)), None);
+        assert_eq!(state.record_and_map(cornix_right, KeyboardEvent::key(0, 7, true)), None);
+        assert_eq!(
+            state.record_and_map(cornix_right, KeyboardEvent::key(0, 0, false)),
+            None
+        );
+
+        // Press three keys and one rotary detent; release one key normally before disconnect.
+        assert_eq!(
+            state.record_and_map(cornix_right, KeyboardEvent::key(1, 0, true)),
+            Some(KeyboardEvent::key(1, 7, true))
+        );
+        assert_eq!(
+            state.record_and_map(cornix_right, KeyboardEvent::key(2, 6, true)),
+            Some(KeyboardEvent::key(2, 13, true))
+        );
+        assert_eq!(
+            state.record_and_map(cornix_right, KeyboardEvent::key(3, 4, true)),
+            Some(KeyboardEvent::key(3, 11, true))
+        );
+        assert_eq!(
+            state.record_and_map(cornix_right, KeyboardEvent::key(3, 5, true)),
+            Some(KeyboardEvent::key(3, 12, true))
+        );
+        assert_eq!(
+            state.record_and_map(
+                cornix_right,
+                KeyboardEvent::rotary_encoder(1, Direction::Clockwise, true)
+            ),
+            Some(KeyboardEvent::rotary_encoder(1, Direction::Clockwise, true))
+        );
+        assert_eq!(
+            state.record_and_map(cornix_right, KeyboardEvent::key(1, 0, false)),
+            Some(KeyboardEvent::key(1, 7, false))
+        );
+        // Duplicate release of an already-released key is suppressed.
+        assert_eq!(
+            state.record_and_map(cornix_right, KeyboardEvent::key(1, 0, false)),
+            None
+        );
+
+        let releases: std::vec::Vec<_> = core::mem::take(&mut state).into_releases(cornix_right).collect();
+        assert_eq!(
+            releases,
+            std::vec![
+                KeyboardEvent::key(2, 13, false),
+                KeyboardEvent::key(3, 11, false),
+                KeyboardEvent::key(3, 12, false),
+                KeyboardEvent::rotary_encoder(1, Direction::Clockwise, false),
+            ]
+        );
+
+        // State is now clear: a second drain is empty, a late release after reconnect
+        // is ignored, and a new press works normally.
+        assert!(state.into_releases(cornix_right).next().is_none());
+        assert_eq!(
+            state.record_and_map(cornix_right, KeyboardEvent::key(3, 5, false)),
+            None
+        );
+        assert_eq!(
+            state.record_and_map(cornix_right, KeyboardEvent::key(3, 5, true)),
+            Some(KeyboardEvent::key(3, 12, true))
+        );
+    }
+
+    #[cfg(not(feature = "_no_usb"))]
+    #[test]
+    fn peripheral_disconnect_releases_held_keys_modifiers_and_layers() {
+        use std::collections::VecDeque;
+
+        use embassy_futures::select::select;
+        use embassy_time::Timer;
+        use rmk_types::action::{Action, KeyAction};
+        use rmk_types::connection::UsbState;
+        use rmk_types::keycode::HidKeyCode;
+        use rmk_types::modifier::ModifierCombination;
+
+        use super::{
+            PeripheralManager, SplitDriverError, SplitReader, SplitWriter, release_peripheral_keys,
+            take_peripheral_key_state,
+        };
+        use crate::channel::USB_REPORT_CHANNEL;
+        use crate::config::{BehaviorConfig, PositionalConfig};
+        use crate::core_traits::Runnable;
+        use crate::event::{AsyncEventPublisher, AsyncPublishableEvent, KeyboardEvent, publish_event_async};
+        use crate::hid::Report;
+        use crate::keyboard::Keyboard;
+        use crate::keymap::{KeyMap, KeymapData};
+        use crate::split::{PeripheralMatrixConfig, SplitMessage};
+        use crate::state::set_usb_state;
+        use crate::test_support::{drain_flash_channel, reset_connection_status, test_block_on};
+        use crate::{k, mo};
+
+        struct ScriptedSplitDriver {
+            inbound: VecDeque<Result<SplitMessage, SplitDriverError>>,
+        }
+
+        impl SplitReader for ScriptedSplitDriver {
+            async fn read(&mut self) -> Result<SplitMessage, SplitDriverError> {
+                Timer::after_millis(1).await;
+                self.inbound.pop_front().unwrap_or(Err(SplitDriverError::Disconnected))
+            }
+        }
+
+        impl SplitWriter for ScriptedSplitDriver {
+            async fn write(&mut self, _message: &SplitMessage) -> Result<usize, SplitDriverError> {
+                Ok(0)
+            }
+        }
+
+        test_block_on(async {
+            let _ = take_peripheral_key_state(0);
+            KeyboardEvent::publisher_async().unwrap().clear();
+            reset_connection_status();
+            set_usb_state(UsbState::Configured);
+            USB_REPORT_CHANNEL.clear();
+
+            let cornix_right = PeripheralMatrixConfig {
+                rows: 4,
+                cols: 7,
+                row_offset: 0,
+                col_offset: 7,
+            };
+
+            let mut layers = [[[KeyAction::No; 14]; 4]; 2];
+            // Left half: A on layer 0, B on layer 1.
+            layers[0][1][1] = k!(A);
+            layers[1][1][1] = k!(B);
+            // Right half (cols 7..=13): RShift at (3,11), MO(1) at (3,12), J/Kp1 at (1,10).
+            layers[0][3][11] = KeyAction::Single(Action::Modifier(ModifierCombination::RSHIFT));
+            layers[0][3][12] = mo!(1);
+            layers[0][1][10] = k!(J);
+            layers[1][1][10] = k!(Kp1);
+
+            let mut behavior = BehaviorConfig::default();
+            let positional: PositionalConfig<4, 14> = PositionalConfig::default();
+            let mut data: KeymapData<4, 14, 2, 0> = KeymapData::new(layers);
+            let keymap = KeyMap::new(&mut data, &mut behavior, &positional).await;
+            let mut keyboard = Keyboard::new(&keymap);
+
+            let driver = ScriptedSplitDriver {
+                inbound: VecDeque::from([
+                    // Hold MO(1), RShift, and (1,3)->(1,10) (resolves to Kp1 on layer 1), then drop link.
+                    Ok(SplitMessage::Key(KeyboardEvent::key(3, 5, true))),
+                    Ok(SplitMessage::Key(KeyboardEvent::key(3, 4, true))),
+                    Ok(SplitMessage::Key(KeyboardEvent::key(1, 3, true))),
+                    Err(SplitDriverError::Disconnected),
+                ]),
+            };
+            let manager = PeripheralManager::new(
+                driver,
+                0,
+                cornix_right,
+                #[cfg(feature = "dfu_split")]
+                crate::split::dfu::UpdatePolicy::MatchHash,
+            );
+
+            select(select(keyboard.run(), drain_flash_channel()), async {
+                manager.run().await;
+                release_peripheral_keys(0, cornix_right).await;
+                Timer::after_millis(5).await;
+
+                // Drain reports from the pre-disconnect chord and its synthetic disconnect release,
+                // verifying the final report before new input is completely released (no mods, no keys).
+                let mut last_report = None;
+                while let Ok(report) = USB_REPORT_CHANNEL.try_receive() {
+                    last_report = Some(report);
+                }
+                assert!(
+                    matches!(
+                        last_report,
+                        Some(Report::KeyboardReport(r)) if r.modifier == 0 && r.keycodes == [0; 6]
+                    ),
+                    "disconnect must release held right-half key and RShift modifier, got {last_report:?}"
+                );
+
+                // Tap left-half (1,1): must emit unshifted Layer-0 'A' (proving MO(1) and RShift released).
+                publish_event_async(KeyboardEvent::key(1, 1, true)).await;
+                Timer::after_millis(2).await;
+                publish_event_async(KeyboardEvent::key(1, 1, false)).await;
+                Timer::after_millis(2).await;
+
+                assert!(matches!(
+                    USB_REPORT_CHANNEL.try_receive(),
+                    Ok(Report::KeyboardReport(r))
+                        if r.modifier == 0 && r.keycodes == [HidKeyCode::A as u8, 0, 0, 0, 0, 0]
+                ));
+                assert!(matches!(
+                    USB_REPORT_CHANNEL.try_receive(),
+                    Ok(Report::KeyboardReport(r)) if r.modifier == 0 && r.keycodes == [0; 6]
+                ));
+                assert!(USB_REPORT_CHANNEL.try_receive().is_err());
+            })
+            .await;
+        });
     }
 }
 
@@ -248,6 +594,7 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
                             use {crate::split::ble::PeerAddress, crate::storage::{StorageItem, store_unchecked}};
                             store_unchecked(StorageItem::PeerAddress(PeerAddress::new(self.id as u8, false, [0; 6]))).await;
                         }
+                        crate::split::ble::central::mark_peers_cleared();
                         SplitMessage::ClearPeer
                     },
                     e = sleep_sub.next_event().fuse() => SplitMessage::SleepState(e.0),
@@ -268,11 +615,13 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
                         self.handle_proactive_hash(hash).await;
                     }
                     Ok(split_message) => self.process_peripheral_message(split_message).await,
+                    Err(SplitDriverError::Disconnected) => return,
                     Err(e) => error!("Peripheral message read error: {:?}", e),
                 },
                 #[cfg(feature = "dfu_split")]
                 Either::Second(Either::First(msg)) => {
-                    if self.send(&msg).await.is_err() {
+                    let clear_peer = matches!(msg, SplitMessage::ClearPeer);
+                    if self.send(&msg).await.is_err() || clear_peer {
                         return;
                     }
                 }
@@ -282,7 +631,8 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
                 }
                 #[cfg(not(feature = "dfu_split"))]
                 Either::Second(msg) => {
-                    if self.send(&msg).await.is_err() {
+                    let clear_peer = matches!(msg, SplitMessage::ClearPeer);
+                    if self.send(&msg).await.is_err() || clear_peer {
                         return;
                     }
                 }
@@ -294,22 +644,17 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
     async fn process_peripheral_message(&self, split_message: SplitMessage) {
         trace!("Got message from peripheral: {:?}", split_message);
         match split_message {
-            SplitMessage::Key(e) => match e.source {
-                KeyboardEventSource::Key(key_pos) => {
-                    // Verify the row/col
-                    if key_pos.row >= self.matrix_config.rows || key_pos.col >= self.matrix_config.cols {
-                        error!("Invalid peripheral row/col: {} {}", key_pos.row, key_pos.col);
-                        return;
-                    }
-                    publish_event_async(KeyboardEvent::key(
-                        key_pos.row + self.matrix_config.row_offset,
-                        key_pos.col + self.matrix_config.col_offset,
-                        e.pressed,
-                    ))
-                    .await;
+            SplitMessage::Key(e) => {
+                if let KeyboardEventSource::Key(key_pos) = e.source
+                    && (key_pos.row >= self.matrix_config.rows || key_pos.col >= self.matrix_config.cols)
+                {
+                    error!("Invalid peripheral row/col: {} {}", key_pos.row, key_pos.col);
+                    return;
                 }
-                _ => publish_event_async(e).await,
-            },
+                if let Some(mapped) = record_peripheral_key(self.id, self.matrix_config, e) {
+                    publish_event_async(mapped).await;
+                }
+            }
             // Non-key events are drop-on-full to keep the split read loop responsive.
             SplitMessage::Pointing(e) => publish_event(e),
             SplitMessage::BatteryStatus(state) => set_peripheral_battery(self.id, state.0),
