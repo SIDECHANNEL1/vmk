@@ -33,6 +33,35 @@ FAILED=()
 ok()   { PASS=$((PASS + 1)); printf '  ok    %s\n' "$1"; }
 bad()  { FAIL=$((FAIL + 1)); FAILED+=("$1"); printf '  FAIL  %s\n' "$1"; }
 
+# sha256_of <file>: portable on macOS (shasum) and Linux (sha256sum).
+sha256_of() {
+    if command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    elif command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    else
+        python3 - "$1" <<'PYHASH'
+import hashlib
+import sys
+
+with open(sys.argv[1], "rb") as handle:
+    print(hashlib.sha256(handle.read()).hexdigest())
+PYHASH
+    fi
+}
+
+# verify_manifest <backup-dir>: every entry in SHA256SUMS.txt must match.
+verify_manifest() {
+    local dir="$1" expected name
+    [[ -f "${dir}/SHA256SUMS.txt" ]] || return 1
+    while read -r expected name; do
+        [[ -n "${expected}" && -n "${name}" ]] || continue
+        [[ -f "${dir}/${name}" ]] || return 1
+        [[ "$(sha256_of "${dir}/${name}")" == "${expected}" ]] || return 1
+    done <"${dir}/SHA256SUMS.txt"
+    return 0
+}
+
 # run <name> <ok|fail> <command...>
 run() {
     local name="$1" expect="$2"
@@ -219,9 +248,15 @@ BACKUPS="${WORK}/backups"
 mkdir -p "${BACKUPS}"
 run "backs up a complete dump" ok env PATH="${FAKEBIN}:${PATH}" \
     "$SCRIPT" --backup-only left --mount "${MNT}" --backup-dir "${BACKUPS}"
-first="$(find "${BACKUPS}" -maxdepth 1 -mindepth 1 -type d | sort | head -n 1)"
-if [[ -n "${first}" ]] \
-    && (cd "${first}" && sha256sum -c SHA256SUMS.txt >/dev/null 2>&1) \
+first=""
+for dir in "${BACKUPS}"/*/; do
+    [[ -d "${dir}" ]] || continue
+    dir="${dir%/}"
+    if [[ -z "${first}" || "${dir}" < "${first}" ]]; then
+        first="${dir}"
+    fi
+done
+if [[ -n "${first}" ]] && verify_manifest "${first}" \
     && [[ -f "${first}/CURRENT.UF2" && -f "${first}/INFO_UF2.TXT" ]]; then
     ok "the first backup verifies against its manifest"
 else
@@ -230,13 +265,15 @@ fi
 
 run "backs up again at the same second and side" ok env PATH="${FAKEBIN}:${PATH}" \
     "$SCRIPT" --backup-only left --mount "${MNT}" --backup-dir "${BACKUPS}"
-count="$(find "${BACKUPS}" -maxdepth 1 -mindepth 1 -type d | wc -l | tr -d '[:space:]')"
+count=0
 verified=0
-while IFS= read -r dir; do
-    if (cd "${dir}" && sha256sum -c SHA256SUMS.txt >/dev/null 2>&1); then
+for dir in "${BACKUPS}"/*/; do
+    [[ -d "${dir}" ]] || continue
+    count=$((count + 1))
+    if verify_manifest "${dir%/}"; then
         verified=$((verified + 1))
     fi
-done < <(find "${BACKUPS}" -maxdepth 1 -mindepth 1 -type d)
+done
 if [[ "${count}" == "2" && "${verified}" == "2" ]]; then
     ok "two same-second backups keep independent verified pairs"
 else
