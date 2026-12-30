@@ -319,6 +319,7 @@ perform_backup() {
     local side="$1"
     local mount_dir="$2"
     local backup_root="$3"
+    local validate_mode="${4:-backup}"
 
     local src_uf2="${mount_dir}/CURRENT.UF2"
     local src_info="${mount_dir}/INFO_UF2.TXT"
@@ -347,7 +348,7 @@ perform_backup() {
     cp "${src_uf2}" "${dst_uf2}"
 
     local uf2_meta
-    uf2_meta="$(validate_uf2 "${dst_uf2}" backup)"
+    uf2_meta="$(validate_uf2 "${dst_uf2}" "${validate_mode}")"
 
     local src_sha dst_sha info_sha
     src_sha="$(sha256_file "${src_uf2}")"
@@ -362,6 +363,11 @@ perform_backup() {
         printf '%s  CURRENT.UF2\n' "${dst_sha}"
         printf '%s  INFO_UF2.TXT\n' "${info_sha}"
     } > "${dest_dir}/SHA256SUMS.txt"
+
+    # A backup that --restore would reject is worth saying now, not when it is needed.
+    if [[ "${validate_mode}" == "backup" ]] && ! validate_uf2 "${dst_uf2}" restore >/dev/null 2>&1; then
+        echo "warning: this backup would not pass --restore validation; keep it, but capture a fresh dump before relying on it" >&2
+    fi
 
     echo "Backup verified: ${dest_dir}"
     echo "  CURRENT.UF2: ${uf2_meta}"
@@ -535,7 +541,7 @@ main() {
             echo "Validated bootloader mount: ${mount_dir}"
 
             if (( skip_backup == 0 )); then
-                perform_backup "${side}" "${mount_dir}" "${backup_dir}"
+                perform_backup "${side}" "${mount_dir}" "${backup_dir}" restore
             else
                 echo "WARNING: --skip-backup set; skipping CURRENT.UF2 backup."
             fi

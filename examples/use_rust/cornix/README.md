@@ -68,6 +68,11 @@ cd examples/use_rust/cornix
 
 # Roll back to a saved backup (supports full dumps in 0x00001000..0x000F4000, copied as RESTORE.UF2)
 ./scripts/flash-uf2.sh --restore BACKUP_DIR/CURRENT.UF2
+
+# Offline regression tests for the helper (no board, no mount, no network)
+bash examples/use_rust/cornix/scripts/test-flash-uf2.sh
 ```
+
+The backup taken before a flash must pass the same validation `--restore` uses; if the dump would be rejected, the helper refuses to flash and `--backup-only` warns instead.
 
 Backups are saved under `${VMK_BACKUP_DIR:-~/.local/share/vmk-cornix-backups}/YYYYMMDDTHHMMSSZ-<side>/` with `CURRENT.UF2`, `INFO_UF2.TXT`, and `SHA256SUMS.txt`. On macOS, `flash-uf2.sh` copies with `cp -X` and performs no post-copy `sync`, `ls`, or `diskutil` access against the mounted volume.
