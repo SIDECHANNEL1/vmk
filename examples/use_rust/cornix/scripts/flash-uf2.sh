@@ -14,6 +14,7 @@ Usage:
   flash-uf2.sh --backup-only <left|right> [--mount DIR] [--backup-dir DIR]
   flash-uf2.sh <left|right> [--mount DIR] [--backup-dir DIR] [--skip-backup]
   flash-uf2.sh --restore <BACKUP_UF2> [--mount DIR]
+  flash-uf2.sh --validate <UF2>
 
 Safely inspect, back up, flash, and restore UF2 images for the Cornix LP
 split keyboard (Ebyte E73-2G4M08S1C nRF52840 with nrfmicro/Adafruit UF2 bootloader).
@@ -31,6 +32,8 @@ Modes:
                            to the bootloader in a single copy without touching the volume afterward.
   --restore BACKUP_UF2     Validate a backed-up nRF52840 UF2 image (0x00001000..0x000F4000,
                            including S140+ZMK full dumps) and restore it to the bootloader.
+  --validate FILE          Check a saved UF2 the way --restore would, without a board
+                           or a mounted volume. Use it on an old backup before relying on it.
 
 Options:
   --mount DIR              Use an explicit UF2 bootloader mount directory instead of
@@ -319,6 +322,7 @@ perform_backup() {
     local side="$1"
     local mount_dir="$2"
     local backup_root="$3"
+    local validate_mode="${4:-backup}"
 
     local src_uf2="${mount_dir}/CURRENT.UF2"
     local src_info="${mount_dir}/INFO_UF2.TXT"
@@ -347,7 +351,7 @@ perform_backup() {
     cp "${src_uf2}" "${dst_uf2}"
 
     local uf2_meta
-    uf2_meta="$(validate_uf2 "${dst_uf2}" backup)"
+    uf2_meta="$(validate_uf2 "${dst_uf2}" "${validate_mode}")"
 
     local src_sha dst_sha info_sha
     src_sha="$(sha256_file "${src_uf2}")"
@@ -362,6 +366,11 @@ perform_backup() {
         printf '%s  CURRENT.UF2\n' "${dst_sha}"
         printf '%s  INFO_UF2.TXT\n' "${info_sha}"
     } > "${dest_dir}/SHA256SUMS.txt"
+
+    # A backup that --restore would reject is worth saying now, not when it is needed.
+    if [[ "${validate_mode}" == "backup" ]] && ! validate_uf2 "${dst_uf2}" restore >/dev/null 2>&1; then
+        echo "warning: this backup would not pass --restore validation; keep it, but capture a fresh dump before relying on it" >&2
+    fi
 
     echo "Backup verified: ${dest_dir}"
     echo "  CURRENT.UF2: ${uf2_meta}"
@@ -480,6 +489,13 @@ main() {
                 restore_path="$2"
                 shift 2
                 ;;
+            --validate)
+                [[ -z "${mode}" ]] || die "conflicting mode: --validate cannot be combined with ${mode}"
+                (( $# >= 2 )) || die "--validate requires a UF2 path"
+                mode="validate"
+                restore_path="$2"
+                shift 2
+                ;;
             --mount)
                 (( $# >= 2 )) || die "--mount requires a directory path"
                 explicit_mount="$2"
@@ -535,12 +551,21 @@ main() {
             echo "Validated bootloader mount: ${mount_dir}"
 
             if (( skip_backup == 0 )); then
-                perform_backup "${side}" "${mount_dir}" "${backup_dir}"
+                perform_backup "${side}" "${mount_dir}" "${backup_dir}" restore
             else
                 echo "WARNING: --skip-backup set; skipping CURRENT.UF2 backup."
             fi
 
             copy_uf2_to_mount "${uf2_path}" "${mount_dir}"
+            ;;
+        validate)
+            echo "Validating saved UF2: ${restore_path}"
+            local v_meta v_sha
+            v_meta="$(validate_uf2 "${restore_path}" restore)"
+            v_sha="$(sha256_file "${restore_path}")"
+            echo "  OK: ${v_meta}"
+            echo "  SHA-256: ${v_sha}"
+            echo "  This image would be accepted by --restore."
             ;;
         restore)
             echo "Validating restore image: ${restore_path}"
