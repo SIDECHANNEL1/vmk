@@ -1542,6 +1542,30 @@ impl<'a> Keyboard<'a> {
                     .await;
                 }
             }
+            KeyboardAction::CgNavBack | KeyboardAction::CgNavForward => {
+                // Browser back/forward in the current OS convention. macOS mode sends
+                // Ctrl+[ / Ctrl+] and the report-level Ctrl/GUI exchange turns them into
+                // Command+[ / Command+]; Windows mode sends Alt+Left / Alt+Right.
+                if event.pressed {
+                    let mac_mode = crate::state::is_ctrl_gui_swapped();
+                    let (key, mods) = match (keyboard_control, mac_mode) {
+                        (KeyboardAction::CgNavBack, true) => (HidKeyCode::LeftBracket, ModifierCombination::LCTRL),
+                        (KeyboardAction::CgNavBack, false) => (HidKeyCode::Left, ModifierCombination::LALT),
+                        (_, true) => (HidKeyCode::RightBracket, ModifierCombination::LCTRL),
+                        (_, false) => (HidKeyCode::Right, ModifierCombination::LALT),
+                    };
+                    self.process_action_key(key, mods, event).await;
+                    self.process_action_key(
+                        key,
+                        mods,
+                        KeyboardEvent {
+                            pressed: false,
+                            source: event.source,
+                        },
+                    )
+                    .await;
+                }
+            }
             KeyboardAction::Bootloader => {
                 // When releasing the key, process the boot action
                 if !event.pressed {
@@ -2847,6 +2871,94 @@ mod test {
         };
 
         block_on(main);
+    }
+
+    #[cfg(not(feature = "_no_usb"))]
+    #[test]
+    fn cg_nav_follows_the_selected_endpoint_mode() {
+        use rmk_types::connection::UsbState;
+
+        use crate::channel::USB_REPORT_CHANNEL;
+
+        struct ResetSwap;
+
+        impl Drop for ResetSwap {
+            fn drop(&mut self) {
+                crate::state::set_ctrl_gui_swap_mask(0);
+            }
+        }
+
+        let _reset = ResetSwap;
+        crate::state::set_usb_state(UsbState::Configured);
+        crate::state::set_ctrl_gui_swap_mask(0);
+        USB_REPORT_CHANNEL.clear();
+
+        block_on(async {
+            let mut keyboard = create_test_keyboard();
+            keyboard.keymap.set_action_at(
+                KeyboardEventSource::key_pos(0, 0),
+                0,
+                KeyAction::Single(Action::KeyboardControl(KeyboardAction::CgNavBack)),
+            );
+
+            // Windows mode: Alt+Left, tapped on press.
+            keyboard.process_inner(KeyboardEvent::key(0, 0, true)).await;
+            let Report::KeyboardReport(report) = USB_REPORT_CHANNEL.try_receive().unwrap() else {
+                panic!()
+            };
+            assert_eq!(report.modifier, ModifierCombination::LALT.into_bits());
+            assert_eq!(report.keycodes[0], HidKeyCode::Left as u8);
+            let Report::KeyboardReport(report) = USB_REPORT_CHANNEL.try_receive().unwrap() else {
+                panic!()
+            };
+            assert_eq!(report.modifier, 0);
+            assert_eq!(report.keycodes, [0; 6]);
+            keyboard.process_inner(KeyboardEvent::key(0, 0, false)).await;
+            assert!(USB_REPORT_CHANNEL.try_receive().is_err(), "the release must send nothing");
+
+            // macOS mode: the binding sends Ctrl+[ and the report exchange shows Command+[.
+            crate::state::set_ctrl_gui_swap_mask(0b1);
+            keyboard.process_inner(KeyboardEvent::key(0, 0, true)).await;
+            let Report::KeyboardReport(report) = USB_REPORT_CHANNEL.try_receive().unwrap() else {
+                panic!()
+            };
+            assert_eq!(
+                report.modifier,
+                ModifierCombination::LCTRL.swap_ctrl_gui().into_bits()
+            );
+            assert_eq!(report.keycodes[0], HidKeyCode::LeftBracket as u8);
+            let Report::KeyboardReport(report) = USB_REPORT_CHANNEL.try_receive().unwrap() else {
+                panic!()
+            };
+            assert_eq!(report.modifier, 0);
+            keyboard.process_inner(KeyboardEvent::key(0, 0, false)).await;
+
+            // Forward uses ] / Right with the same mode switch.
+            keyboard.keymap.set_action_at(
+                KeyboardEventSource::key_pos(0, 0),
+                0,
+                KeyAction::Single(Action::KeyboardControl(KeyboardAction::CgNavForward)),
+            );
+            keyboard.process_inner(KeyboardEvent::key(0, 0, true)).await;
+            let Report::KeyboardReport(report) = USB_REPORT_CHANNEL.try_receive().unwrap() else {
+                panic!()
+            };
+            assert_eq!(report.keycodes[0], HidKeyCode::RightBracket as u8);
+            let Report::KeyboardReport(report) = USB_REPORT_CHANNEL.try_receive().unwrap() else {
+                panic!()
+            };
+            assert_eq!(report.modifier, 0);
+            keyboard.process_inner(KeyboardEvent::key(0, 0, false)).await;
+
+            crate::state::set_ctrl_gui_swap_mask(0);
+            keyboard.process_inner(KeyboardEvent::key(0, 0, true)).await;
+            let Report::KeyboardReport(report) = USB_REPORT_CHANNEL.try_receive().unwrap() else {
+                panic!()
+            };
+            assert_eq!(report.modifier, ModifierCombination::LALT.into_bits());
+            assert_eq!(report.keycodes[0], HidKeyCode::Right as u8);
+            keyboard.process_inner(KeyboardEvent::key(0, 0, false)).await;
+        });
     }
 
     #[cfg(feature = "storage")]

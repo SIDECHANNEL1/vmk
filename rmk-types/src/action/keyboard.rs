@@ -31,4 +31,10 @@ pub enum KeyboardAction {
     SwapCtrlGuiOff,
     /// Toggle per-endpoint Ctrl/GUI modifier swap
     SwapCtrlGuiToggle,
+    /// Browser back in the current OS convention: Ctrl+[ (shown as Command+[ while
+    /// the Ctrl/GUI swap is on) or Alt+Left when it is off
+    CgNavBack,
+    /// Browser forward in the current OS convention: Ctrl+] (shown as Command+] while
+    /// the Ctrl/GUI swap is on) or Alt+Right when it is off
+    CgNavForward,
 }
