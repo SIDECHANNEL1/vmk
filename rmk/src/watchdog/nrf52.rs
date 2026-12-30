@@ -13,7 +13,9 @@ const TIMEOUT_TICKS: u32 = 163_840; // 5s at 32768 Hz
 /// BLE exchange before the timeout would fire.
 const FEED_INTERVAL: Duration = Duration::from_secs(2);
 
-const _: () = assert!(TIMEOUT_TICKS / 32_768 > FEED_INTERVAL.as_secs() as u32);
+// core::assert, not the plain macro: under the defmt feature the bare `assert!` resolves to
+// defmt's macro, whose panic path is not const, so this guard failed to compile for the target.
+const _: () = ::core::assert!(TIMEOUT_TICKS / 32_768 > FEED_INTERVAL.as_secs() as u32);
 
 /// nRF52 watchdog wrapper around a single [`WatchdogHandle`].
 ///
