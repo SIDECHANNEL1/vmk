@@ -264,6 +264,22 @@ uf2gen "${WORK}/restore-below-bounds.uf2" --addr 0x0 --blocks 4
 run "rejects a restore image below the restore bounds" fail \
     "$SCRIPT" --restore "${WORK}/restore-below-bounds.uf2" --mount "${MNT}"
 
+echo "== Saved-image validation (--validate, no board)"
+
+run "validates a saved dump without a board or mount" ok \
+    "$SCRIPT" --validate "${WORK}/restore-ok.uf2"
+if grep -q 'would be accepted by --restore' "${WORK}/last.log"; then
+    ok "the validate output says --restore would accept it"
+else
+    bad "the validate output says --restore would accept it"
+fi
+
+run "rejects a saved dump with a foreign family" fail \
+    "$SCRIPT" --validate "${WORK}/restore-seeed-usb-id.uf2"
+
+run "rejects a saved dump past the restore bounds" fail \
+    "$SCRIPT" --validate "${WORK}/restore-past-bounds.uf2"
+
 echo "== Backups"
 
 BACKUPS="${WORK}/backups"

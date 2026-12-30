@@ -69,6 +69,9 @@ cd examples/use_rust/cornix
 # Roll back to a saved backup (supports full dumps in 0x00001000..0x000F4000, copied as RESTORE.UF2)
 ./scripts/flash-uf2.sh --restore BACKUP_DIR/CURRENT.UF2
 
+# Check a saved UF2 exactly as --restore would, without a board or a mounted volume
+./scripts/flash-uf2.sh --validate BACKUP_DIR/CURRENT.UF2
+
 # Offline regression tests for the helper (no board, no mount, no network)
 bash examples/use_rust/cornix/scripts/test-flash-uf2.sh
 ```

@@ -14,6 +14,7 @@ Usage:
   flash-uf2.sh --backup-only <left|right> [--mount DIR] [--backup-dir DIR]
   flash-uf2.sh <left|right> [--mount DIR] [--backup-dir DIR] [--skip-backup]
   flash-uf2.sh --restore <BACKUP_UF2> [--mount DIR]
+  flash-uf2.sh --validate <UF2>
 
 Safely inspect, back up, flash, and restore UF2 images for the Cornix LP
 split keyboard (Ebyte E73-2G4M08S1C nRF52840 with nrfmicro/Adafruit UF2 bootloader).
@@ -31,6 +32,8 @@ Modes:
                            to the bootloader in a single copy without touching the volume afterward.
   --restore BACKUP_UF2     Validate a backed-up nRF52840 UF2 image (0x00001000..0x000F4000,
                            including S140+ZMK full dumps) and restore it to the bootloader.
+  --validate FILE          Check a saved UF2 the way --restore would, without a board
+                           or a mounted volume. Use it on an old backup before relying on it.
 
 Options:
   --mount DIR              Use an explicit UF2 bootloader mount directory instead of
@@ -486,6 +489,13 @@ main() {
                 restore_path="$2"
                 shift 2
                 ;;
+            --validate)
+                [[ -z "${mode}" ]] || die "conflicting mode: --validate cannot be combined with ${mode}"
+                (( $# >= 2 )) || die "--validate requires a UF2 path"
+                mode="validate"
+                restore_path="$2"
+                shift 2
+                ;;
             --mount)
                 (( $# >= 2 )) || die "--mount requires a directory path"
                 explicit_mount="$2"
@@ -547,6 +557,15 @@ main() {
             fi
 
             copy_uf2_to_mount "${uf2_path}" "${mount_dir}"
+            ;;
+        validate)
+            echo "Validating saved UF2: ${restore_path}"
+            local v_meta v_sha
+            v_meta="$(validate_uf2 "${restore_path}" restore)"
+            v_sha="$(sha256_file "${restore_path}")"
+            echo "  OK: ${v_meta}"
+            echo "  SHA-256: ${v_sha}"
+            echo "  This image would be accepted by --restore."
             ;;
         restore)
             echo "Validating restore image: ${restore_path}"
