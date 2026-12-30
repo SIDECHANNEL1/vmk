@@ -9,6 +9,8 @@ use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
 use embedded_storage::nor_flash::{NorFlash, NorFlashError, NorFlashErrorKind};
 use embedded_storage_async::nor_flash::NorFlash as AsyncNorFlash;
+use embassy_futures::select::{Either, select};
+use embassy_time::{Duration, Timer};
 use rmk_types::connection::ConnectionType;
 use rmk_types::morse::MorseProfile;
 use sequential_storage::Error as SSError;
@@ -127,6 +129,21 @@ fn set_ctrl_gui_swap_persistence(state: CtrlGuiSwapPersistence) {
 
 #[cfg(test)]
 pub(crate) static CTRL_GUI_SWAP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// How long the storage task waits before rewriting a Ctrl/GUI mask that flash
+/// refused, so the latest desired value is not lost when no further key input arrives.
+const CTRL_GUI_SWAP_RETRY_DELAY: Duration = Duration::from_secs(5);
+
+/// Whether a Ctrl/GUI mask write is still waiting for flash to acknowledge it.
+fn ctrl_gui_swap_write_pending() -> bool {
+    let target = crate::state::ctrl_gui_swap_mask();
+    CTRL_GUI_SWAP_PERSISTENCE.lock(|cell| match cell.get() {
+        // An unreadable boot mask is recovered by the next key input, which can merge
+        // untouched endpoints; a blind rewrite here would drop them.
+        CtrlGuiSwapPersistence::Synced { last_stored, .. } => target != last_stored,
+        CtrlGuiSwapPersistence::Unrestored { .. } => false,
+    })
+}
 
 #[cfg(test)]
 pub(crate) fn reset_ctrl_gui_swap_persistence_for_test() {
@@ -537,6 +554,19 @@ impl<F: AsyncNorFlash> Storage<F> {
         }
     }
 
+    /// Rewrite the latest desired Ctrl/GUI mask after flash refused it, without new input.
+    async fn retry_ctrl_gui_swap_write(&mut self) {
+        let target = crate::state::ctrl_gui_swap_mask();
+        if self.put(StorageItem::CtrlGuiSwapMask(target)).await.is_ok() {
+            CTRL_GUI_SWAP_PERSISTENCE.lock(|cell| {
+                cell.set(CtrlGuiSwapPersistence::Synced {
+                    last_stored: target,
+                    failed_snapshot: None,
+                })
+            });
+        }
+    }
+
     pub async fn new(flash: F, storage_config: &StorageConfig) -> Self {
         assert!(
             storage_config.num_sectors >= 2,
@@ -724,7 +754,20 @@ impl<F: AsyncNorFlash> Storage<F> {
 impl<F: AsyncNorFlash> crate::core_traits::Runnable for Storage<F> {
     async fn run(&mut self) -> ! {
         loop {
-            let (message, reply_id) = FLASH_CHANNEL.receive().await;
+            // A mask write flash refused is retried on its own, so the latest desired
+            // value lands even when the user never presses another key.
+            let request = if ctrl_gui_swap_write_pending() {
+                match select(FLASH_CHANNEL.receive(), Timer::after(CTRL_GUI_SWAP_RETRY_DELAY)).await {
+                    Either::First(request) => Some(request),
+                    Either::Second(()) => None,
+                }
+            } else {
+                Some(FLASH_CHANNEL.receive().await)
+            };
+            let Some((message, reply_id)) = request else {
+                self.retry_ctrl_gui_swap_write().await;
+                continue;
+            };
             let result = match message {
                 FlashOperationMessage::Store(item) => {
                     self.put(item).await.map(|_| None).map_err(print_storage_error::<F>)
