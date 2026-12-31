@@ -602,6 +602,25 @@ macro_rules! user {
     };
 }
 
+/// Create a one-shot BLE host disconnect action.
+///
+/// Disconnects the host bonded to the given BLE profile when the key is released,
+/// keeping the bond and the selected profile, like ZMK's `&bt BT_DISC n`.
+///
+/// # Parameters
+/// - `$profile`: Index of the BLE profile (0-4 with the default profile count)
+///
+/// # Example (internal use only)
+/// ```ignore
+/// btdisc!(1)
+/// ```
+#[macro_export]
+macro_rules! btdisc {
+    ($profile: literal) => {
+        $crate::types::action::KeyAction::Single($crate::types::action::Action::BleDisconnect($profile))
+    };
+}
+
 /// Create a keyboard control action.
 ///
 /// This macro creates actions for system-level keyboard operations.
@@ -690,4 +709,4 @@ macro_rules! steno {
             $crate::types::steno::StenoKey::$key,
         ))
     };
-}
+    }
