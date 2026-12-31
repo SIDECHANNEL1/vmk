@@ -462,6 +462,7 @@ fn wire_values_locked() {
             encode(&Action::Special(SpecialKey::GraveEscape))
         ),
         ("Action::User(9)", encode(&Action::User(9))),
+        ("Action::BleDisconnect(2)", encode(&Action::BleDisconnect(2))),
         // --- KeyCode discriminants (postcard tags by ordinal, not repr) ---
         ("KeyCode::Hid(A)", encode(&KeyCode::Hid(HidKeyCode::A))),
         (
