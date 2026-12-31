@@ -87,4 +87,9 @@ pub enum Action {
     /// the bitmap and decides when a stroke is complete.
     #[cfg(feature = "steno")]
     Steno(StenoKey),
+    /// Disconnect the host bonded to the given BLE profile once, keeping the bond.
+    ///
+    /// ZMK の `&bt BT_DISC n` 相当。選択中のプロファイルとボンドはそのまま残すので、
+    /// ホストは同じボンドで再接続できる。追加は末尾なので、既存 variant の postcard タグは変わらない。
+    BleDisconnect(u8),
 }
