@@ -284,19 +284,20 @@ jobs:
     needs: discover
     if: needs.discover.outputs.code == 'true' && fromJson(needs.discover.outputs.esp)[0] != null
     runs-on: ubuntu-latest
+    env:
+      # Pin to last green esp-rs/rust-build release; 1.100.0.0 fails linking
+      # esp32s3_ble (__pre_init in .rwtext: "l32r: literal placed after use").
+      ESP_RUST_VERSION: "1.97.0.0"
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@v2
         with:
-          tool: espup
+          tool: espup@0.19.0
           fallback: none
       - name: Resolve ESP toolchain versions
         id: esp-version
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          echo "rust=$(gh api repos/esp-rs/rust-build/releases/latest --jq '.tag_name | ltrimstr("v")')" >> "$GITHUB_OUTPUT"
           echo "espup=$(espup --version | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v5
         id: esp-toolchain
@@ -304,11 +305,10 @@ jobs:
           path: |
             ~/.rustup/toolchains/esp
             ~/export-esp.sh
-          key: esp-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ steps.esp-version.outputs.rust }}-${{ steps.esp-version.outputs.espup }}
+          key: esp-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ env.ESP_RUST_VERSION }}-${{ steps.esp-version.outputs.espup }}
       - name: Install esp toolchain
         if: steps.esp-toolchain.outputs.cache-hit != 'true'
         env:
-          ESP_RUST_VERSION: ${{ steps.esp-version.outputs.rust }}
           GITHUB_TOKEN: ${{ github.token }}
         run: espup install --targets esp32s3 --toolchain-version "$ESP_RUST_VERSION" --skip-version-parse
       - uses: actions/cache/save@v5
