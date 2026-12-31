@@ -1,7 +1,7 @@
 use rmk::types::action::{Action, EncoderAction, KeyAction};
 use rmk::types::constants::NUM_BLE_PROFILES;
 use rmk::types::modifier::ModifierCombination;
-use rmk::{a, encoder, k, kbctrl, ltp, mo, mtp, shifted, to, user, wm};
+use rmk::{a, btdisc, encoder, k, kbctrl, ltp, mo, mtp, shifted, to, user, wm};
 
 pub(crate) const ROW: usize = 4;
 pub(crate) const COL: usize = 14;
@@ -40,8 +40,8 @@ const BT_PREV: KeyAction = KeyAction::Single(Action::User(NUM_BLE_PROFILES as u8
 /// - layer 3 r2 c0: `&bt LSHFT` (invalid Bluetooth command parameter) -> No
 /// - layer 1 r2 c1: `&studio_unlock` has no RMK key action (Rynk unlock is the
 ///   hardware `unlock_keys` chord in `central.rs`) -> No
-/// - layer 4 `&bt BT_DISC n` has no one-shot RMK action; mapped to `user!(n)`
-///   (selects profile n; holding it 5 s disconnects that profile)
+/// - layer 4 `&bt BT_DISC n` maps to `btdisc!(n)`: one press disconnects that
+///   profile's host and keeps its bond
 #[rustfmt::skip]
 pub const fn get_default_keymap() -> [[[KeyAction; COL]; ROW]; NUM_LAYER] {
     [
@@ -77,7 +77,7 @@ pub const fn get_default_keymap() -> [[[KeyAction; COL]; ROW]; NUM_LAYER] {
         [
             [kbctrl!(Bootloader), a!(Transparent), a!(Transparent), a!(Transparent), a!(Transparent), BT_NEXT, a!(No), a!(Transparent), a!(Transparent), a!(Transparent), a!(Transparent), a!(Transparent), a!(Transparent), a!(No)],
             [a!(Transparent), a!(Transparent), a!(Transparent), user!(1), user!(0), BT_PREV, a!(No), a!(Transparent), a!(Transparent), a!(Transparent), a!(Transparent), a!(Transparent), a!(Transparent), a!(Transparent)],
-            [k!(CapsLock), a!(Transparent), a!(Transparent), user!(3), user!(1) /* BT_DISC 1 */, user!(0) /* BT_DISC 0 */, a!(Transparent), a!(Transparent), a!(Transparent), a!(Transparent), a!(Transparent), a!(Transparent), a!(Transparent), a!(No)],
+            [k!(CapsLock), a!(Transparent), a!(Transparent), user!(3), btdisc!(1), btdisc!(0), a!(Transparent), a!(Transparent), a!(Transparent), a!(Transparent), a!(Transparent), a!(Transparent), a!(Transparent), a!(No)],
             [a!(Transparent), a!(Transparent), a!(Transparent), k!(MouseBtn3), k!(MouseBtn1), to!(0), a!(No), a!(Transparent), a!(Transparent), a!(Transparent), k!(MouseBtn3), k!(MouseBtn2), k!(MouseBtn1), a!(No)],
         ],
     ]
