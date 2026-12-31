@@ -709,4 +709,4 @@ macro_rules! steno {
             $crate::types::steno::StenoKey::$key,
         ))
     };
-    }
+}
