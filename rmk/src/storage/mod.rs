@@ -114,12 +114,11 @@ enum CtrlGuiSwapPersistence {
     Unrestored { dirty_bits: u16 },
 }
 
-static CTRL_GUI_SWAP_PERSISTENCE: BlockingMutex<crate::RawMutex, Cell<CtrlGuiSwapPersistence>> = BlockingMutex::new(
-    Cell::new(CtrlGuiSwapPersistence::Synced {
+static CTRL_GUI_SWAP_PERSISTENCE: BlockingMutex<crate::RawMutex, Cell<CtrlGuiSwapPersistence>> =
+    BlockingMutex::new(Cell::new(CtrlGuiSwapPersistence::Synced {
         last_stored: 0,
         failed_snapshot: None,
-    }),
-);
+    }));
 
 fn set_ctrl_gui_swap_persistence(state: CtrlGuiSwapPersistence) {
     CTRL_GUI_SWAP_PERSISTENCE.lock(|cell| cell.set(state));

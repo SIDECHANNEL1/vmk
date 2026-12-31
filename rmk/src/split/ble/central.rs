@@ -421,8 +421,10 @@ pub(crate) async fn scan_and_connect_peripherals<'a, C: Controller + CentralCmds
         let action = next_central_action(&peripheral_slots, crate::state::current_sleep_state(), defer_verified);
         if action == CentralAction::ConnectVerified {
             // Connect to `Disconnected` peripherals whose advertised format is verified.
-            let targets: heapless::Vec<Address, { crate::NUM_SPLIT_PERIPHERALS }> =
-                verified_pending.iter().map(|(_, addr, _)| Address::random(*addr)).collect();
+            let targets: heapless::Vec<Address, { crate::NUM_SPLIT_PERIPHERALS }> = verified_pending
+                .iter()
+                .map(|(_, addr, _)| Address::random(*addr))
+                .collect();
             let config = ConnectConfig {
                 connect_params: default_split_conn_params(),
                 scan_config: ScanConfig {
@@ -439,8 +441,9 @@ pub(crate) async fn scan_and_connect_peripherals<'a, C: Controller + CentralCmds
             {
                 Either::First(Ok(Ok(conn))) => {
                     let peer = conn.peer_address();
-                    if let Some(&(id, addr, format)) =
-                        verified_pending.iter().find(|(_, addr, _)| Address::random(*addr) == peer)
+                    if let Some(&(id, addr, format)) = verified_pending
+                        .iter()
+                        .find(|(_, addr, _)| Address::random(*addr) == peer)
                     {
                         info!("Connected to peripheral {}", id);
                         peripheral_slots[id] = SlotState::Connected { addr, format };
@@ -497,7 +500,10 @@ pub(crate) async fn scan_and_connect_peripherals<'a, C: Controller + CentralCmds
                 .collect();
             let _watch_guard = set_watched_pending(&targets);
             PENDING_ADV_SEEN.reset();
-            info!("Verifying adv format for {} known peripheral(s)", unverified_pending.len());
+            info!(
+                "Verifying adv format for {} known peripheral(s)",
+                unverified_pending.len()
+            );
             let session = start_scan(stack, SPLIT_CENTRAL_SCAN_WINDOW, &targets).await;
             // Allow time for any initial 10s directed-advertising phase to fall back to
             // undirected advertising carrying decodable format data.
@@ -515,12 +521,9 @@ pub(crate) async fn scan_and_connect_peripherals<'a, C: Controller + CentralCmds
 
             match event {
                 Ok(Either3::First((seen_addr, advertised_id, observed_format))) => {
-                    for update in reconcile_verified_peripheral(
-                        &mut peripheral_slots,
-                        seen_addr,
-                        advertised_id,
-                        observed_format,
-                    ) {
+                    for update in
+                        reconcile_verified_peripheral(&mut peripheral_slots, seen_addr, advertised_id, observed_format)
+                    {
                         store_unchecked(StorageItem::PeerAddress(update)).await;
                     }
                 }
@@ -1331,7 +1334,12 @@ mod scan_tests {
             let updates = reconcile_verified_peripheral(&mut slots, seen.0, seen.1, seen.2);
             assert_eq!(updates.len(), 1);
             assert_eq!(
-                (updates[0].peer_id, updates[0].is_valid, updates[0].address, updates[0].legacy),
+                (
+                    updates[0].peer_id,
+                    updates[0].is_valid,
+                    updates[0].address,
+                    updates[0].legacy
+                ),
                 (0, true, raw_addr, false)
             );
             assert_eq!(
