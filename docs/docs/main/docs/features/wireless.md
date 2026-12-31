@@ -62,6 +62,8 @@ Vial user keycodes can be configured to operate wireless profiles. Suppose that 
 - `User(N+4)`: clear the stored split peer bond — hold the key for 5 seconds (BLE split keyboards only)
 - `User(N+5)`: switch to the dongle bond slot, a slot of its own that profile cycling never reaches. Hold the key for 5 seconds to look for another dongle; the current dongle bond stays until a new dongle pairs, and comes back if you tap the key again. Keyboards built with the `dongle` feature only — see [Dongle](./dongle).
 
+To drop one host without the 5-second hold, use the dedicated action instead of a user key: `bt_disc(n)` in `keyboard.toml`, `btdisc!(n)` from Rust, or the "BLE Disconnect" entry in VMK Studio. Releasing the key disconnects the host bonded to profile `n` and keeps its bond and the selected profile, so that host can reconnect. This is ZMK's `&bt BT_DISC n`. Unlike the profile keys above, it never starts pairing a new host.
+
 Vial also provides a way to customize the displayed keycode, see `customKeycodes` in [this example](https://github.com/rmk-rs/rmk/blob/main/examples/use_rust/nrf52840_ble/vial.json). If `customKeycodes` are configured, the `User0` ~ `User(N+3)` will be displayed as `BT0`, ..., `Switch Output`.
 
 A paired profile reconnects to its host. While that host isn't connected, another host can pair with the active profile and replaces the old host once pairing finishes. A host paired with one profile can't connect on another; clear that profile first to move the host.
