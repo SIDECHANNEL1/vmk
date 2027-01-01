@@ -113,6 +113,11 @@ pub(crate) enum BleProfileAction {
     Disconnect(u8),
     Previous,
     Next,
+    /// Disconnect the host on a profile once and keep its bond, without touching the selection.
+    ///
+    /// 5 秒ホールドの [`BleProfileAction::Disconnect`] が再ペアリング待ちに入るのに対し、
+    /// こちらは一度切るだけで、選択中のプロファイルもボンドもそのまま残す (ZMK の `&bt BT_DISC n`)。
+    DisconnectHost(u8),
     /// Clear a profile's bond without selecting it. None means clearing the current profile.
     ClearBond(Option<u8>),
 }

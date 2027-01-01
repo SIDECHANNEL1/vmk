@@ -1346,6 +1346,15 @@ impl<'a> Keyboard<'a> {
             Action::KeyboardControl(c) => self.process_action_keyboard_control(c, event).await,
             Action::Special(special_key) => self.process_action_special(special_key, event).await,
             Action::User(id) => self.process_user(id, event).await,
+            // BLE ホストの一度きりの切断。押下では何もせず、離した時点で BLE タスクへ送る。
+            #[cfg(feature = "_ble")]
+            Action::BleDisconnect(profile) => {
+                if !event.pressed {
+                    crate::channel::BLE_PROFILE_CHANNEL
+                        .send(crate::ble::profile::BleProfileAction::DisconnectHost(profile))
+                        .await;
+                }
+            }
             Action::TriLayerLower => {
                 // Tri-layer lower, turn layer 1 on and update layer state
                 self.process_action_layer_switch(1, event);

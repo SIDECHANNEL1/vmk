@@ -495,16 +495,26 @@ async fn run_ble_keyboard<
                     continue;
                 }
                 Either3::Second(action) => {
-                    use crate::ble::profile::BleProfileAction::{ClearBond, Disconnect, Next, Previous, Switch};
+                    use crate::ble::profile::BleProfileAction::{
+                        ClearBond, Disconnect, DisconnectHost, Next, Previous, Switch,
+                    };
 
                     let last_host = crate::NUM_BLE_PROFILES.saturating_sub(1) as u8;
                     let target = match action {
-                        Switch(target) | Disconnect(target) => target,
+                        Switch(target) | Disconnect(target) | DisconnectHost(target) => target,
                         ClearBond(target) => target.unwrap_or(profile_id),
                         Next if profile_id < last_host => profile_id + 1,
                         Next => 0,
                         Previous => profile_id.checked_sub(1).unwrap_or(last_host),
                     };
+                    // 一度だけの切断は接続を落とすだけ。選択もボンドも再ペアリング待ちも変えない。
+                    // 切断後の再アドバタイズは、接続終了を受け取る経路が行う。
+                    if matches!(action, DisconnectHost(_)) {
+                        if let Some(conn) = host_connections.get(&target) {
+                            conn.disconnect();
+                        }
+                        continue;
+                    }
                     if matches!(action, Disconnect(_) | ClearBond(_)) {
                         if target == profile_id {
                             // The selected profile waits for a new host.
@@ -1320,6 +1330,35 @@ mod tests {
             assert!(expired.selected_profile().bonded);
             let Some(StorageValue::BondInfo(saved)) = read(StorageKey::BondInfo(0)).await.unwrap() else {
                 panic!("re-pairing must preserve the stored bond");
+            };
+            assert_eq!(saved, bond);
+        });
+    }
+
+    #[test]
+    fn one_shot_disconnect_keeps_bond_and_selected_profile() {
+        use crate::ble::profile::{BleProfileAction, ProfileInfo};
+        use crate::channel::BLE_PROFILE_CHANNEL;
+        use crate::state::{current_ble_status, current_profile, wait_for_connection_status};
+        use crate::storage::{StorageKey, StorageValue, read};
+
+        let bond = ProfileInfo {
+            cccd_table: heapless::Vec::from_slice(&[1, 2]).unwrap(),
+            ..Default::default()
+        };
+        with_stalled_keyboard(core::slice::from_ref(&bond), async {
+            wait_for_connection_status(|s| s.selected_profile().state == BleState::Advertising).await;
+            assert!(current_ble_status().bonded);
+
+            // 一度だけの切断では、ボンドも選択中プロファイルも変わらない。
+            BLE_PROFILE_CHANNEL.send(BleProfileAction::DisconnectHost(0)).await;
+            // 1 枠のキューなので、この送信は前のアクションをタスクが受け取るまで待つ。
+            BLE_PROFILE_CHANNEL.send(BleProfileAction::Switch(0)).await;
+
+            assert_eq!(current_profile(), 0);
+            assert!(current_ble_status().bonded, "one-shot disconnect must keep the bond");
+            let Some(StorageValue::BondInfo(saved)) = read(StorageKey::BondInfo(0)).await.unwrap() else {
+                panic!("one-shot disconnect must preserve the stored bond");
             };
             assert_eq!(saved, bond);
         });

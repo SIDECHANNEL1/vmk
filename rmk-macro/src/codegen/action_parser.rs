@@ -349,6 +349,9 @@ pub(crate) fn parse_action(key: &str) -> TokenStream2 {
     } else if lower.starts_with("stn(") {
         let ident = expand_steno_key(strip_call(key).trim());
         return quote! { ::rmk::types::action::Action::Steno(::rmk::types::steno::StenoKey::#ident) };
+    } else if lower.starts_with("bt_disc(") {
+        let profile = parse_numeric_arg(strip_call(key), "bt_disc");
+        return quote! { ::rmk::types::action::Action::BleDisconnect(#profile) };
     } else if lower.starts_with("user") {
         // Support both User(X) and UserX formats
         let number_str = if lower.starts_with("user(") {
@@ -769,6 +772,15 @@ mod tests {
         assert!(squash(&expand("WM(C,LCtrl)")).contains("Action::KeyWithModifier"));
         assert!(squash(&expand("MOD(LCtrl | LAlt | LGui)")).contains("Action::Modifier"));
         assert!(squash(&expand("OSM(LShift)")).contains("Action::OneShotModifier"));
+    }
+
+    #[test]
+    fn bt_disc_parses_as_a_one_shot_ble_disconnect() {
+        // ZMK の `&bt BT_DISC n` 相当。押した瞬間ではなく離した時点で切断する。
+        assert!(
+            squash(&expand("BT_DISC(2)"))
+                .contains("KeyAction::Single(::rmk::types::action::Action::BleDisconnect(2u8))")
+        );
     }
 
     #[test]
