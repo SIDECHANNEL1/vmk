@@ -2914,7 +2914,10 @@ mod test {
             assert_eq!(report.modifier, 0);
             assert_eq!(report.keycodes, [0; 6]);
             keyboard.process_inner(KeyboardEvent::key(0, 0, false)).await;
-            assert!(USB_REPORT_CHANNEL.try_receive().is_err(), "the release must send nothing");
+            assert!(
+                USB_REPORT_CHANNEL.try_receive().is_err(),
+                "the release must send nothing"
+            );
 
             // macOS mode: the binding sends Ctrl+[ and the report exchange shows Command+[.
             crate::state::set_ctrl_gui_swap_mask(0b1);
@@ -2922,10 +2925,7 @@ mod test {
             let Report::KeyboardReport(report) = USB_REPORT_CHANNEL.try_receive().unwrap() else {
                 panic!()
             };
-            assert_eq!(
-                report.modifier,
-                ModifierCombination::LCTRL.swap_ctrl_gui().into_bits()
-            );
+            assert_eq!(report.modifier, ModifierCombination::LCTRL.swap_ctrl_gui().into_bits());
             assert_eq!(report.keycodes[0], HidKeyCode::LeftBracket as u8);
             let Report::KeyboardReport(report) = USB_REPORT_CHANNEL.try_receive().unwrap() else {
                 panic!()
