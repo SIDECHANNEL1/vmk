@@ -50,3 +50,9 @@ Use `scripts/flash-uf2.sh` to verify local artifacts, back up `CURRENT.UF2` with
 ```
 
 Backups are stored under `${VMK_BACKUP_DIR:-~/.local/share/vmk-toucan2-backups}/YYYYMMDDTHHMMSSZ-<side>/` with `CURRENT.UF2`, `INFO_UF2.TXT`, and `SHA256SUMS.txt`. On macOS, `flash-uf2.sh` copies images with `cp -X` to avoid extended-attribute writes on the UF2 volume.
+
+`scripts/test-flash-uf2.sh` exercises the validation, backup and flash paths offline with UF2 fixtures built in a temporary directory, so it needs no board and no mounted volume:
+
+```bash
+bash scripts/test-flash-uf2.sh
+```

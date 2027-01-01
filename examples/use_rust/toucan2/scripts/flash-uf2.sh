@@ -60,7 +60,7 @@ sha256_file() {
 # Validate a UF2 file using python3.
 # Args: path mode
 #   mode="firmware": magic + 256B flash payloads + family 0xADA52840 + range 0x00001000..0x000A0000
-#   mode="restore":  magic + 256B flash payloads + family 0xADA52840/0x28860044 + range 0x00001000..0x000F4000
+#   mode="restore":  magic + 256B flash payloads + family 0xADA52840 + range 0x00001000..0x000F4000
 #   mode="backup":   magic + non-zero size + valid 512-byte blocks
 validate_uf2() {
     local uf2_path="$1"
@@ -75,9 +75,12 @@ UF2_MAGIC_START1 = 0x9E5D5157
 UF2_MAGIC_END = 0x0AB16F30
 UF2_FLAG_NOFLASH = 0x00000001
 UF2_FLAG_FAMILY_ID = 0x00002000
+# The UF2 family list (microsoft/uf2 utils/uf2families.json) carries exactly one
+# nRF52840 family, 0xADA52840, and every Adafruit- or Seeed-derived nRF52
+# bootloader stamps its dumps with it. 0x28860044 is Seeed's USB VID/PID for the
+# XIAO DFU screen, not a UF2 family, so it is not accepted here.
 NRF52840_FAMILY_ID = 0xADA52840
-XIAO_NRF52840_FAMILY_ID = 0x28860044
-RESTORE_FAMILY_IDS = (NRF52840_FAMILY_ID, XIAO_NRF52840_FAMILY_ID)
+RESTORE_FAMILY_IDS = (NRF52840_FAMILY_ID,)
 
 path = sys.argv[1]
 mode = sys.argv[2]
@@ -343,6 +346,11 @@ perform_backup() {
         printf '%s  CURRENT.UF2\n' "${dst_sha}"
         printf '%s  INFO_UF2.TXT\n' "${info_sha}"
     } > "${dest_dir}/SHA256SUMS.txt"
+
+    # A backup that --restore would reject is worth saying now, not when it is needed.
+    if [[ "${validate_mode}" == "backup" ]] && ! validate_uf2 "${dst_uf2}" restore >/dev/null 2>&1; then
+        echo "warning: this backup would not pass --restore validation; keep it, but capture a fresh dump before relying on it" >&2
+    fi
 
     echo "Backup verified: ${dest_dir}"
     echo "  CURRENT.UF2: ${uf2_meta}"
