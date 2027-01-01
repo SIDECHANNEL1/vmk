@@ -2976,8 +2976,11 @@ mod test {
             );
 
             let part = InMemoryFlash::<16_384, 4_096, 1>::new();
-            let mut storage =
-                Box::pin(Storage::new(async_flash_wrapper(part.clone()), &StorageConfig::default())).await;
+            let mut storage = Box::pin(Storage::new(
+                async_flash_wrapper(part.clone()),
+                &StorageConfig::default(),
+            ))
+            .await;
 
             let body = async {
                 part.fail_writes(true);
@@ -3044,8 +3047,11 @@ mod test {
             );
 
             let part = InMemoryFlash::<16_384, 4_096, 1>::new();
-            let mut storage =
-                Box::pin(Storage::new(async_flash_wrapper(part.clone()), &StorageConfig::default())).await;
+            let mut storage = Box::pin(Storage::new(
+                async_flash_wrapper(part.clone()),
+                &StorageConfig::default(),
+            ))
+            .await;
 
             let body = async {
                 keyboard.process_inner(KeyboardEvent::key(0, 0, true)).await;

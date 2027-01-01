@@ -3,14 +3,14 @@ use core::fmt::Debug;
 use core::future::{Future, poll_fn};
 
 use embassy_embedded_hal::adapter::BlockingAsync;
+use embassy_futures::select::{Either, select};
 use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
 use embassy_sync::channel::{Channel, TrySendError};
 use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
+use embassy_time::{Duration, Timer};
 use embedded_storage::nor_flash::{NorFlash, NorFlashError, NorFlashErrorKind};
 use embedded_storage_async::nor_flash::NorFlash as AsyncNorFlash;
-use embassy_futures::select::{Either, select};
-use embassy_time::{Duration, Timer};
 use rmk_types::connection::ConnectionType;
 use rmk_types::morse::MorseProfile;
 use sequential_storage::Error as SSError;
@@ -116,12 +116,11 @@ enum CtrlGuiSwapPersistence {
     Unrestored { dirty_bits: u16 },
 }
 
-static CTRL_GUI_SWAP_PERSISTENCE: BlockingMutex<crate::RawMutex, Cell<CtrlGuiSwapPersistence>> = BlockingMutex::new(
-    Cell::new(CtrlGuiSwapPersistence::Synced {
+static CTRL_GUI_SWAP_PERSISTENCE: BlockingMutex<crate::RawMutex, Cell<CtrlGuiSwapPersistence>> =
+    BlockingMutex::new(Cell::new(CtrlGuiSwapPersistence::Synced {
         last_stored: 0,
         failed_snapshot: None,
-    }),
-);
+    }));
 
 fn set_ctrl_gui_swap_persistence(state: CtrlGuiSwapPersistence) {
     CTRL_GUI_SWAP_PERSISTENCE.lock(|cell| cell.set(state));
