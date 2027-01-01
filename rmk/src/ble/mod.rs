@@ -1356,10 +1356,7 @@ mod tests {
             BLE_PROFILE_CHANNEL.send(BleProfileAction::Switch(0)).await;
 
             assert_eq!(current_profile(), 0);
-            assert!(
-                current_ble_status().bonded,
-                "one-shot disconnect must keep the bond"
-            );
+            assert!(current_ble_status().bonded, "one-shot disconnect must keep the bond");
             let Some(StorageValue::BondInfo(saved)) = read(StorageKey::BondInfo(0)).await.unwrap() else {
                 panic!("one-shot disconnect must preserve the stored bond");
             };
