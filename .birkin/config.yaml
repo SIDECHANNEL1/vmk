@@ -73,6 +73,10 @@ verify:
       cmd: "bash examples/use_rust/cornix/scripts/build-uf2.sh"
       kind: build
       timeout_seconds: 300
+    - name: test-cornix-flash-script
+      cmd: "bash examples/use_rust/cornix/scripts/test-flash-uf2.sh"
+      kind: test
+      timeout_seconds: 180
   check_ci_parity: true
 
 invariants:
