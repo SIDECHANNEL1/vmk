@@ -25,6 +25,10 @@ FAMILY_NRF52840=0xADA52840
 # ID, and the Cornix helper does not accept it on either path.
 SEEED_USB_ID=0x28860044
 FAMILY_UNKNOWN=0x1E1F2D3C
+# The nRFmicro/Adafruit bootloader stamps its own board family into the
+# CURRENT.UF2 dump it exposes on the Cornix LP. --restore must accept it;
+# firmware validation must not.
+BOOTLOADER_DUMP_FAMILY=0x239A0029
 
 PASS=0
 FAIL=0
@@ -222,6 +226,10 @@ uf2gen "${WORK}/wrong-family.uf2" --family "${SEEED_USB_ID}"
 set_dist left "${WORK}/wrong-family.uf2"
 run "rejects a non-nRF52840 firmware family" fail "$SCRIPT" --check
 
+uf2gen "${WORK}/firmware-bootloader-dump-family.uf2" --family "${BOOTLOADER_DUMP_FAMILY}"
+set_dist left "${WORK}/firmware-bootloader-dump-family.uf2"
+run "rejects the bootloader dump family as firmware" fail "$SCRIPT" --check
+
 uf2gen "${DIST}/cornix_left.uf2"
 rm -f "${DIST}/cornix_right.uf2"
 run "reports a missing local artifact" fail "$SCRIPT" --check
@@ -247,6 +255,10 @@ MNT="${WORK}/mount"
 uf2gen "${WORK}/restore-ok.uf2" --blocks 40
 make_mount "${MNT}" "${WORK}/restore-ok.uf2"
 run "restores a complete nRF52840 dump" ok "$SCRIPT" --restore "${WORK}/restore-ok.uf2" --mount "${MNT}"
+
+uf2gen "${WORK}/restore-bootloader-dump-family.uf2" --blocks 40 --family "${BOOTLOADER_DUMP_FAMILY}"
+run "accepts the bootloader's own dump family on restore" ok \
+    "$SCRIPT" --restore "${WORK}/restore-bootloader-dump-family.uf2" --mount "${MNT}"
 
 uf2gen "${WORK}/restore-seeed-usb-id.uf2" --blocks 40 --family "${SEEED_USB_ID}"
 run "rejects a Seeed USB ID in the UF2 family field" fail \
